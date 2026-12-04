@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 [dependencies]
+libc.workspace = true
 reqwest.workspace = true
 tar.workspace = true
 flate2.workspace = true
