@@ -18,6 +18,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const STACK_SIZE: usize = 1024 * 1024;
+const HANDSHAKE_READY: u8 = 0x52;
 const HANDSHAKE_GO: u8 = 0x47;
 const HANDSHAKE_ABORT: u8 = 0x58;
 static FORWARD_TARGET: AtomicI32 = AtomicI32::new(0);
@@ -55,6 +56,8 @@ struct ChildConfig {
     command: Vec<OsString>,
     pipe_read: libc::c_int,
     pipe_write: libc::c_int,
+    ready_read: libc::c_int,
+    ready_write: libc::c_int,
 }
 
 #[derive(Debug)]
@@ -376,15 +379,19 @@ fn supervise_workload(command: &[OsString]) -> io::Result<i32> {
 }
 
 fn child_main(config: &ChildConfig) -> io::Result<i32> {
-    // The helper parent is responsible for maps and cgroup placement before release.
+    // Tell the helper we are alive and blocked before it writes namespace maps.
+    write_pipe(config.ready_write, HANDSHAKE_READY)?;
+    // SAFETY: these pipe descriptors were created by pipe2 and are owned by this process.
+    unsafe {
+        libc::close(config.ready_write);
+        libc::close(config.pipe_write);
+    }
+    // The helper parent installs uid/gid maps and cgroup membership before releasing us.
     if read_pipe(config.pipe_read)? != HANDSHAKE_GO {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "runtime startup aborted by parent"));
     }
-    // SAFETY: these descriptors were created by pipe2 and are owned by this process.
-    unsafe {
-        libc::close(config.pipe_read);
-        libc::close(config.pipe_write);
-    }
+    // SAFETY: the handshake read descriptor is owned by this process.
+    unsafe { libc::close(config.pipe_read); }
 
     child_mount_setup(config)?;
     orbit_runtime_close_fds_and_drop_privileges()?;
@@ -491,18 +498,14 @@ fn orbit_runtime_close_fds_and_drop_privileges() -> io::Result<()> {
     install_seccomp()
 }
 
-fn orbit_close_and_drop() -> io::Result<()> {
-    // Container stdio is preserved; every inherited descriptor at or above 3 is closed.
-    close_inherited_fds()?;
-    orbit_runtime::drop_all_capabilities()?;
-    orbit_runtime::install_seccomp()
-}
-
 unsafe extern "C" fn child_entry(argument: *mut c_void) -> libc::c_int {
     // SAFETY: argument points to the parent's ChildConfig allocation, inherited by clone's COW VM.
     let config = unsafe { &*(argument.cast::<ChildConfig>()) };
-    // SAFETY: close the unused pipe writer in the cloned child.
-    unsafe { libc::close(config.pipe_write); }
+    // SAFETY: close the unused ends of the two handshake pipes in the child.
+    unsafe {
+        libc::close(config.pipe_write);
+        libc::close(config.ready_read);
+    }
     // SAFETY: PDEATHSIG is set before waiting for the parent handshake.
     if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) } == -1 {
         eprintln!("orbit-init: PR_SET_PDEATHSIG failed: {}", io::Error::last_os_error());
@@ -577,25 +580,34 @@ fn init_process(rootfs: &Path, state_dir: &Path, limits: RuntimeLimits, command:
     let (rootfs, _upper, _work, merged) = prepare_state(rootfs, state_dir)?;
     let state_dir = merged.parent().ok_or_else(|| io::Error::other("invalid state directory"))?.to_path_buf();
 
-    let mut pipes = [0_i32; 2];
-    // SAFETY: pipe2 writes two file descriptors to the valid array.
-    if unsafe { libc::pipe2(pipes.as_mut_ptr(), libc::O_CLOEXEC) } == -1 {
+    let mut parent_to_child = [-1_i32; 2];
+    let mut child_to_parent = [-1_i32; 2];
+    // SAFETY: pipe2 writes two descriptors to each valid output array.
+    if unsafe { libc::pipe2(parent_to_child.as_mut_ptr(), libc::O_CLOEXEC) } == -1 {
         return Err(io::Error::last_os_error());
+    }
+    // SAFETY: child_to_parent is another valid two-element descriptor array.
+    if unsafe { libc::pipe2(child_to_parent.as_mut_ptr(), libc::O_CLOEXEC) } == -1 {
+        let error = io::Error::last_os_error();
+        unsafe { libc::close(parent_to_child[0]); libc::close(parent_to_child[1]); }
+        return Err(error);
     }
 
     let child_config = Box::new(ChildConfig {
         rootfs,
         state_dir,
         command: command.to_vec(),
-        pipe_read: pipes[0],
-        pipe_write: pipes[1],
+        pipe_read: parent_to_child[0],
+        pipe_write: parent_to_child[1],
+        ready_read: child_to_parent[0],
+        ready_write: child_to_parent[1],
     });
     let mut stack = vec![0_u8; STACK_SIZE];
     let stack_top = unsafe { stack.as_mut_ptr().add(stack.len()) } as usize & !15_usize;
     let stack_top = stack_top as *mut c_void;
 
-    // clone is confined to this single-threaded helper process. The callback performs
-    // only namespace-child setup and blocks until the parent has installed maps/cgroups.
+    // clone is confined to this single-threaded helper process. The callback first
+    // reports READY, then blocks until maps and cgroup placement are complete.
     // SAFETY: stack is a dedicated writable child stack and child_config remains alive.
     let child_pid = unsafe {
         libc::clone(
@@ -606,44 +618,70 @@ fn init_process(rootfs: &Path, state_dir: &Path, limits: RuntimeLimits, command:
         )
     };
     if child_pid == -1 {
-        // SAFETY: both pipe descriptors are owned by this helper.
-        unsafe { libc::close(pipes[0]); libc::close(pipes[1]); }
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        unsafe {
+            libc::close(parent_to_child[0]);
+            libc::close(parent_to_child[1]);
+            libc::close(child_to_parent[0]);
+            libc::close(child_to_parent[1]);
+        }
+        return Err(error);
     }
 
     FORWARD_TARGET.store(child_pid, Ordering::Release);
-    // Parent no longer needs the child's read end.
-    // SAFETY: pipe descriptor is owned by this helper.
-    unsafe { libc::close(pipes[0]); }
-
+    // Parent and child close the opposite ends of both pipes.
+    unsafe {
+        libc::close(parent_to_child[0]);
+        libc::close(child_to_parent[1]);
+    }
     let setup_result = (|| {
+        if read_pipe(child_to_parent[0])? != HANDSHAKE_READY {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "namespace child did not report READY"));
+        }
+        // SAFETY: the ready pipe read descriptor is owned by this helper.
+        unsafe { libc::close(child_to_parent[0]); }
+
+        let pending = PENDING_SIGNAL.swap(0, Ordering::AcqRel);
+        if pending != 0 {
+            // SAFETY: child_pid is the just-created direct child.
+            unsafe { libc::kill(child_pid, pending); }
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "container startup interrupted by signal"));
+        }
+
         let proc_root = Path::new("/proc");
+        // SAFETY: geteuid/getegid are scalar queries.
         let uid = unsafe { libc::geteuid() };
         let gid = unsafe { libc::getegid() };
         write_user_namespace_maps(proc_root, child_pid as u32, uid, gid, 0, 0)?;
+
         let cgroup_root = std::env::var_os("ORBIT_CGROUP_ROOT")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/sys/fs/cgroup"));
+        // SAFETY: getpid returns the helper's PID for the cgroup name.
         let cgroup = create_cgroup(&cgroup_root, limits, unsafe { libc::getpid() as u32 })?;
         if let Err(error) = cgroup.attach_pid(child_pid as u32) {
             let _ = cgroup.remove();
             return Err(error);
         }
-        if let Err(error) = write_pipe(pipes[1], HANDSHAKE_GO) {
+        if let Err(error) = write_pipe(parent_to_child[1], HANDSHAKE_GO) {
             let _ = cgroup.remove();
             return Err(error);
         }
-        // SAFETY: close writer after releasing child.
-        unsafe { libc::close(pipes[1]); }
+        // SAFETY: close the writer after releasing the child.
+        unsafe { libc::close(parent_to_child[1]); }
         Ok(cgroup)
     })();
 
     let cgroup = match setup_result {
         Ok(cgroup) => cgroup,
         Err(error) => {
-            let _ = write_pipe(pipes[1], HANDSHAKE_ABORT);
-            // SAFETY: close writer and kill child on setup failure.
-            unsafe { libc::close(pipes[1]); libc::kill(child_pid, libc::SIGKILL); }
+            let _ = write_pipe(parent_to_child[1], HANDSHAKE_ABORT);
+            // SAFETY: close remaining pipe ends and ensure the blocked child is terminated.
+            unsafe {
+                libc::close(parent_to_child[1]);
+                libc::close(child_to_parent[0]);
+                libc::kill(child_pid, libc::SIGKILL);
+            }
             let _ = waitpid_blocking(child_pid);
             FORWARD_TARGET.store(0, Ordering::Release);
             return Err(error);
