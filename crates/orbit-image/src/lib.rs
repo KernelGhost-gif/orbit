@@ -1,7 +1,7 @@
 #![deny(warnings)]
 use flate2::read::GzDecoder;
 use reqwest::blocking::{Client, Response};
-use reqwest::header::{ACCEPT, AUTHORIZATION, USER_AGENT};
+use reqwest::header::{ACCEPT, AUTHORIZATION};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Cursor, Read, Write};
@@ -26,6 +26,56 @@ pub enum ImageError {
     Compression(String),
     #[error("unsafe archive path or link: {0}")]
     UnsafeArchive(String),
+}
+
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Whiteout {
+    None,
+    Remove(PathBuf),
+    OpaqueDirectory(PathBuf),
+}
+
+pub fn normalize_layer_path(path: &Path) -> Result<PathBuf, ImageError> {
+    if path.as_os_str().is_empty() {
+        return Err(ImageError::UnsafeArchive("empty archive path".to_owned()));
+    }
+    if path.is_absolute() {
+        return Err(ImageError::UnsafeArchive(path.display().to_string()));
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => normalized.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(ImageError::UnsafeArchive(path.display().to_string()));
+            }
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        Err(ImageError::UnsafeArchive("empty normalized archive path".to_owned()))
+    } else {
+        Ok(normalized)
+    }
+}
+
+pub fn classify_whiteout(path: &Path) -> Result<(PathBuf, Whiteout), ImageError> {
+    let normalized = normalize_layer_path(path)?;
+    let Some(name) = normalized.file_name().and_then(|name| name.to_str()).map(str::to_owned) else {
+        return Ok((normalized, Whiteout::None));
+    };
+    let parent = normalized.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+    if name == ".wh..wh..opq" {
+        return Ok((parent.clone(), Whiteout::OpaqueDirectory(parent)));
+    }
+    if let Some(target) = name.strip_prefix(".wh.") {
+        if target.is_empty() || target == "." || target == ".." {
+            return Err(ImageError::UnsafeArchive(path.display().to_string()));
+        }
+        return Ok((normalized, Whiteout::Remove(parent.join(target))));
+    }
+    Ok((normalized, Whiteout::None))
 }
 
 #[derive(Clone, Debug)]
