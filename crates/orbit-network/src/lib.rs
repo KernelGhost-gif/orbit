@@ -300,13 +300,10 @@ impl NetlinkRoute {
 
     pub fn create_veth(&self, host_name: &str, peer_name: &str) -> Result<(u32, u32), NetlinkError> {
         let peer_c = CString::new(peer_name).map_err(|_| NetlinkError::InvalidInterfaceName)?;
-        let mut peer = vec![0_u8; 16];
-        append_attr(&mut peer, IFLA_IFNAME, peer_c.as_bytes_with_nul())?;
-
         let mut veth_data = Vec::new();
+        // VETH_INFO_PEER contains exactly one ifinfomsg followed by peer attributes.
         let mut peer_payload = vec![0_u8; 16];
-        // ifinfomsg must be the first bytes inside VETH_INFO_PEER.
-        peer_payload.extend_from_slice(&peer);
+        append_attr(&mut peer_payload, IFLA_IFNAME, peer_c.as_bytes_with_nul())?;
         append_attr(&mut veth_data, VETH_INFO_PEER, &peer_payload)?;
 
         let mut info = Vec::new();
