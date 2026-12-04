@@ -1,9 +1,12 @@
 #![deny(warnings)]
+
+pub mod raft;
+pub use raft::*;
 use orbit_core::FencingToken;
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 const MAGIC: [u8; 4] = *b"ORBW";
@@ -21,14 +24,14 @@ pub enum WalError {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WalRecord { pub term: u64, pub index: u64, pub payload: Vec<u8> }
 #[derive(Debug)]
-pub struct Wal { file: File, records: Vec<WalRecord> }
+pub struct Wal { path: PathBuf, file: File, records: Vec<WalRecord> }
 
 impl Wal {
     pub fn open(path: &Path) -> Result<Self, WalError> {
         let mut file = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
         let records = recover(&mut file)?;
         file.seek(SeekFrom::End(0))?;
-        Ok(Self { file, records })
+        Ok(Self { path: path.to_path_buf(), file, records })
     }
     pub fn records(&self) -> &[WalRecord] { &self.records }
     pub fn append(&mut self, term: u64, index: u64, payload: &[u8]) -> Result<(), WalError> {
@@ -48,6 +51,61 @@ impl Wal {
         self.records.push(WalRecord { term, index, payload: payload.to_vec() });
         Ok(())
     }
+    /// Atomically truncate an uncommitted suffix, preserving the last complete frame.
+    pub fn truncate_suffix(&mut self, first_removed_index: u64) -> Result<(), WalError> {
+        let retained = self.records
+            .iter()
+            .filter(|record| record.index < first_removed_index)
+            .cloned()
+            .collect::<Vec<_>>();
+        self.rewrite_atomically(retained)
+    }
+
+    /// Atomically remove records covered by a durable snapshot.
+    pub fn compact_prefix(&mut self, through_index: u64) -> Result<(), WalError> {
+        let retained = self.records
+            .iter()
+            .filter(|record| record.index > through_index)
+            .cloned()
+            .collect::<Vec<_>>();
+        self.rewrite_atomically(retained)
+    }
+
+    fn rewrite_atomically(&mut self, retained: Vec<WalRecord>) -> Result<(), WalError> {
+        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let file_name = self.path.file_name()
+            .ok_or_else(|| WalError::Io(io::Error::new(io::ErrorKind::InvalidInput, "WAL path has no filename")))?;
+        let temporary = parent.join(format!(".{}.rewrite.{}", file_name.to_string_lossy(), std::process::id()));
+        let mut replacement = OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+        let write_result = (|| {
+            for record in &retained {
+                if record.payload.len() > MAX_RECORD_BYTES || record.payload.len() > u32::MAX as usize {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "WAL record exceeds configured maximum"));
+                }
+                let mut header = Vec::with_capacity(HEADER_LEN);
+                header.extend_from_slice(&MAGIC);
+                header.extend_from_slice(&record.term.to_le_bytes());
+                header.extend_from_slice(&record.index.to_le_bytes());
+                header.extend_from_slice(&(record.payload.len() as u32).to_le_bytes());
+                header.extend_from_slice(&crc32fast::hash(&record.payload).to_le_bytes());
+                replacement.write_all(&header)?;
+                replacement.write_all(&record.payload)?;
+            }
+            replacement.sync_all()?;
+            std::fs::rename(&temporary, &self.path)?;
+            File::open(parent)?.sync_all()?;
+            Ok::<(), io::Error>(())
+        })();
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(WalError::Io(error));
+        }
+        self.file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        self.file.seek(SeekFrom::End(0))?;
+        self.records = retained;
+        Ok(())
+    }
+
 }
 
 fn read_until_eof(reader: &mut File, buffer: &mut [u8]) -> io::Result<usize> {
