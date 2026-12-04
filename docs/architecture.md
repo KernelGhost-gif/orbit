@@ -12,7 +12,7 @@ The intended runtime has three process roles:
 2. A privileged node supervisor performs kernel operations. Tokio worker threads must never call fork and then run Rust code in the child.
 3. A single-threaded re-exec helper starts as a fresh executable image and performs namespace, mount, cgroup, capability and seccomp setup before execve of the workload.
 
-The re-exec design is required because allocator, libc and runtime locks may be held by other threads at fork time. The current namespace crate exposes the child-side unshare and parent-side user-map primitives; a race-free clone3/eventfd/pipe supervisor and full handshake are not yet integrated.
+The re-exec design is required because allocator, libc and runtime locks may be held by other threads at fork time. The CLI uses safe process spawning to re-exec its own executable into the hidden `__orbit-init` entry point. That fresh single-threaded helper calls `clone(2)` with the required namespaces, receives a child READY notification, writes setgroups/uid_map/gid_map, attaches the stopped child to a cgroup v2 leaf, and sends GO over a separate pipe. The child does not continue until the parent has completed those operations. The helper owns signal forwarding and waitpid reaping; the namespace init process reaps workload descendants.
 
 ## Kernel isolation primitives
 
