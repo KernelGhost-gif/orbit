@@ -163,11 +163,49 @@ fn run_client(address: Ipv4Addr, gateway: Ipv4Addr) -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+
+fn run_container_app_server() -> Result<(), Box<dyn std::error::Error>> {
+    let tcp_listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 9000))?;
+    let udp_socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 9001))?;
+    udp_socket.set_read_timeout(Some(Duration::from_millis(250)))?;
+    thread::spawn(move || {
+        let mut buffer = [0_u8; 65_535];
+        loop {
+            match udp_socket.recv_from(&mut buffer) {
+                Ok((length, peer)) => {
+                    let _ = udp_socket.send_to(&buffer[..length], peer);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock || error.kind() == io::ErrorKind::TimedOut => {}
+                Err(_) => return,
+            }
+        }
+    });
+    for incoming in tcp_listener.incoming() {
+        let mut stream = incoming?;
+        thread::spawn(move || {
+            let mut request = [0_u8; 2048];
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.read(&mut request);
+            let body = b"ORBIT-NETWORK-OK\n";
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(body);
+        });
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut arguments = std::env::args().skip(1);
     let role = arguments.next().ok_or("helper role missing")?;
     let address = parse_ipv4(&arguments.next().ok_or("container address missing")?)?;
     let gateway = parse_ipv4(&arguments.next().ok_or("gateway address missing")?)?;
+    if role == "app-server" {
+        return run_container_app_server();
+    }
 
     // This helper is a fresh, single-threaded executable. It does not fork a
     // post-fork Rust child from a multi-threaded Tokio process.
