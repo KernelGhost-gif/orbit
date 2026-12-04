@@ -1,6 +1,9 @@
 #![deny(warnings)]
 use orbit_network::{forward_tcp, forward_udp, ServiceDns};
+use std::fs;
+use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::Duration;
@@ -27,7 +30,11 @@ fn free_udp_port() -> u16 {
 fn wait_for_server(address: SocketAddr, child: &mut Child) {
     for _ in 0..80 {
         if let Some(status) = child.try_wait().expect("check server process") {
-            panic!("container server exited before listening: {status}");
+            let mut stderr = String::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                let _ = pipe.read_to_string(&mut stderr);
+            }
+            panic!("container server exited before listening: {status}; stderr: {stderr}");
         }
         if TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok() {
             return;
@@ -66,12 +73,15 @@ fn two_alpine_containers_resolve_service_dns_and_receive_host_forwarded_tcp_udp(
     service_dns.register("api", server_ip).expect("register API service");
 
     let executable = env!("CARGO_BIN_EXE_orbit");
-    let server_script = concat!(
-        "mkdir -p /tmp/www; ",
-        "printf 'ORBIT-NETWORK-OK\\n' > /tmp/www/index.html; ",
-        "(while true; do busybox nc -u -l -p 9001 -e /bin/cat; done) >/dev/null 2>&1 & ",
-        "exec busybox httpd -f -p 9000 -h /tmp/www"
-    );
+    let rootfs = orbit_image::pull_image("alpine:latest", &home).expect("pull Alpine rootfs");
+    let helper_source = std::env::var_os("ORBIT_NETNS_HELPER_BINARY")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_orbit-netns-helper")));
+    let helper_target = rootfs.join("tmp/orbit-net-helper");
+    fs::copy(&helper_source, &helper_target).expect("install static network service in Alpine rootfs");
+    fs::set_permissions(&helper_target, fs::Permissions::from_mode(0o755))
+        .expect("make Alpine network service executable");
+
     let mut server = Command::new(executable)
         .args([
             "run",
@@ -81,9 +91,10 @@ fn two_alpine_containers_resolve_service_dns_and_receive_host_forwarded_tcp_udp(
             "--network-ip", "10.88.0.2",
             "alpine:latest",
             "--",
-            "/bin/sh",
-            "-c",
-            server_script,
+            "/tmp/orbit-net-helper",
+            "app-server",
+            "10.88.0.2",
+            "10.88.0.1",
         ])
         .env("ORBIT_HOME", &home)
         .env("ORBIT_CGROUP_ROOT", "/sys/fs/cgroup")
