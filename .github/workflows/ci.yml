@@ -123,3 +123,15 @@ jobs:
           RUSTC_BIN="$(rustup which rustc)"
           HELPER_BIN="$GITHUB_WORKSPACE/target/x86_64-unknown-linux-musl/release/orbit-netns-helper"
           sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" "RUSTC=$RUSTC_BIN" "ORBIT_PRIVILEGED_TESTS=1" "ORBIT_CGROUP_ROOT=/sys/fs/cgroup" "ORBIT_NETNS_HELPER_BINARY=$HELPER_BIN" "$CARGO_BIN" test -p orbit-cli --test network_container_gate -- --nocapture
+
+  raft-chaos-gate:
+    name: Raft quorum, ReadIndex, snapshot and 50-seed chaos gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Run deterministic Raft chaos and SIGKILL recovery gate
+        run: cargo test -p orbit-consensus --test raft_chaos -- --nocapture
