@@ -11,3 +11,6 @@ harness = false
 crc32fast.workspace = true
 orbit-core = { path = "../orbit-core" }
 thiserror.workspace = true
+
+[lints]
+workspace = true
