@@ -32,7 +32,13 @@ pub fn make_mounts_private() -> io::Result<()> {
 
 pub fn mount_overlay(lower: &Path, upper: &Path, work: &Path, merged: &Path) -> io::Result<()> {
     for path in [lower, upper, work, merged] {
-        if !path.is_absolute() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "OverlayFS paths must be absolute")); }
+        if !path.is_absolute() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "OverlayFS paths must be absolute"));
+        }
+        let encoded = path.to_string_lossy();
+        if encoded.contains(',') || encoded.contains(':') {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "OverlayFS paths may not contain option separators"));
+        }
     }
     let upper_meta = std::fs::metadata(upper)?;
     let work_meta = std::fs::metadata(work)?;
@@ -48,18 +54,24 @@ pub fn mount_proc(target: &Path) -> io::Result<()> {
     mount_call(Some(Path::new("proc")), target, Some("proc"), (libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong, None)
 }
 
+/// Mount a fresh sysfs instance instead of bind-mounting the host's sysfs tree.
 pub fn mount_sys_read_only(target: &Path) -> io::Result<()> {
-    mount_call(Some(Path::new("/sys")), target, None, (libc::MS_BIND | libc::MS_REC) as libc::c_ulong, None)?;
-    mount_call(None, target, None, (libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong, None)
+    mount_call(
+        Some(Path::new("sysfs")),
+        target,
+        Some("sysfs"),
+        (libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong,
+        None,
+    )
 }
 
 pub fn pivot_root_and_detach(new_root: &Path) -> io::Result<()> {
-    if !new_root.is_absolute() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "new root must be absolute")); }
+    let new_root = ensure_root_is_not_host_root(new_root)?;
     let old_root = new_root.join(".orbit-old-root");
     std::fs::create_dir_all(&old_root)?;
-    let new_root_c = c_path(new_root)?;
+    let new_root_c = c_path(&new_root)?;
     let old_root_c = c_path(&old_root)?;
-    // SAFETY: valid paths are supplied and pivot_root is only invoked by the isolated child.
+    // SAFETY: canonical non-host-root paths are supplied by the isolated child.
     if unsafe { libc::syscall(libc::SYS_pivot_root, new_root_c.as_ptr(), old_root_c.as_ptr()) } == -1 {
         return Err(io::Error::last_os_error());
     }
