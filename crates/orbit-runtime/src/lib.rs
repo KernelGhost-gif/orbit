@@ -8,8 +8,7 @@ use orbit_filesystem::{
 use orbit_namespaces::{write_user_namespace_maps, REQUIRED_NAMESPACE_FLAGS};
 use std::ffi::{c_void, CString, OsString};
 use std::fs;
-use std::io::{self, Read, Write};
-use std::os::unix::ffi::OsStrExt;
+use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -147,10 +146,6 @@ fn read_pipe(fd: libc::c_int) -> io::Result<u8> {
     }
 }
 
-fn c_path(path: &Path) -> io::Result<CString> {
-    CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))
-}
 
 fn enable_cgroup_controllers(root: &Path) -> io::Result<()> {
     let available = fs::read_to_string(root.join("cgroup.controllers"))?;
@@ -552,7 +547,7 @@ fn init_process(rootfs: &Path, state_dir: &Path, limits: RuntimeLimits, command:
     close_inherited_fds()?;
     install_forwarders(forward_signal)?;
 
-    let (rootfs, upper, work, merged) = prepare_state(rootfs, state_dir)?;
+    let (rootfs, _upper, _work, merged) = prepare_state(rootfs, state_dir)?;
     let state_dir = merged.parent().ok_or_else(|| io::Error::other("invalid state directory"))?.to_path_buf();
 
     let mut pipes = [0_i32; 2];
@@ -603,8 +598,14 @@ fn init_process(rootfs: &Path, state_dir: &Path, limits: RuntimeLimits, command:
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/sys/fs/cgroup"));
         let cgroup = create_cgroup(&cgroup_root, limits, unsafe { libc::getpid() as u32 })?;
-        cgroup.attach_pid(child_pid as u32)?;
-        write_pipe(pipes[1], HANDSHAKE_GO)?;
+        if let Err(error) = cgroup.attach_pid(child_pid as u32) {
+            let _ = cgroup.remove();
+            return Err(error);
+        }
+        if let Err(error) = write_pipe(pipes[1], HANDSHAKE_GO) {
+            let _ = cgroup.remove();
+            return Err(error);
+        }
         // SAFETY: close writer after releasing child.
         unsafe { libc::close(pipes[1]); }
         Ok(cgroup)
