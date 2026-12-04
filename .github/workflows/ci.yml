@@ -111,7 +111,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y musl-tools
           rustup target add x86_64-unknown-linux-musl
-          CC=musl-gcc CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc cargo build -p orbit-network --bin orbit-netns-helper --release --target x86_64-unknown-linux-musl
+          CARGO_BIN="$(command -v cargo)"
+          RUSTC_BIN="$(rustup which rustc)"
+          sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" "RUSTC=$RUSTC_BIN" "CC=musl-gcc" "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc" "$CARGO_BIN" build -p orbit-network --bin orbit-netns-helper --release --target x86_64-unknown-linux-musl
       - name: Run two real Alpine container networking gate
         env:
           ORBIT_PRIVILEGED_TESTS: "1"
