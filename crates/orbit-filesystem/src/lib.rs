@@ -1,0 +1,95 @@
+#![deny(warnings)]
+use std::ffi::CString;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+fn c_path(path: &Path) -> io::Result<CString> {
+    CString::new(path.as_os_str().as_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))
+}
+
+fn mount_call(source: Option<&Path>, target: &Path, filesystem: Option<&str>, flags: libc::c_ulong, data: Option<&str>) -> io::Result<()> {
+    let source = source.map(c_path).transpose()?;
+    let target = c_path(target)?;
+    let filesystem = filesystem.map(CString::new).transpose().map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "filesystem contains NUL"))?;
+    let data = data.map(CString::new).transpose().map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "mount data contains NUL"))?;
+    // SAFETY: pointers refer to live NUL-terminated strings for the duration of mount(2).
+    let result = unsafe {
+        libc::mount(
+            source.as_ref().map_or(std::ptr::null(), |value| value.as_ptr()),
+            target.as_ptr(),
+            filesystem.as_ref().map_or(std::ptr::null(), |value| value.as_ptr()),
+            flags,
+            data.as_ref().map_or(std::ptr::null(), |value| value.as_ptr().cast()),
+        )
+    };
+    if result == -1 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+pub fn make_mounts_private() -> io::Result<()> {
+    mount_call(None, Path::new("/"), None, (libc::MS_PRIVATE | libc::MS_REC) as libc::c_ulong, None)
+}
+
+pub fn mount_overlay(lower: &Path, upper: &Path, work: &Path, merged: &Path) -> io::Result<()> {
+    for path in [lower, upper, work, merged] {
+        if !path.is_absolute() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "OverlayFS paths must be absolute")); }
+    }
+    let upper_meta = std::fs::metadata(upper)?;
+    let work_meta = std::fs::metadata(work)?;
+    use std::os::unix::fs::MetadataExt;
+    if upper_meta.dev() != work_meta.dev() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "OverlayFS upperdir and workdir must share a filesystem"));
+    }
+    let options = format!("lowerdir={},upperdir={},workdir={}", lower.display(), upper.display(), work.display());
+    mount_call(None, merged, Some("overlay"), 0, Some(&options))
+}
+
+pub fn mount_proc(target: &Path) -> io::Result<()> {
+    mount_call(Some(Path::new("proc")), target, Some("proc"), (libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong, None)
+}
+
+pub fn mount_sys_read_only(target: &Path) -> io::Result<()> {
+    mount_call(Some(Path::new("/sys")), target, None, (libc::MS_BIND | libc::MS_REC) as libc::c_ulong, None)?;
+    mount_call(None, target, None, (libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong, None)
+}
+
+pub fn pivot_root_and_detach(new_root: &Path) -> io::Result<()> {
+    if !new_root.is_absolute() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "new root must be absolute")); }
+    let old_root = new_root.join(".orbit-old-root");
+    std::fs::create_dir_all(&old_root)?;
+    let new_root_c = c_path(new_root)?;
+    let old_root_c = c_path(&old_root)?;
+    // SAFETY: valid paths are supplied and pivot_root is only invoked by the isolated child.
+    if unsafe { libc::syscall(libc::SYS_pivot_root, new_root_c.as_ptr(), old_root_c.as_ptr()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the string literal is NUL-terminated and chdir has no pointer lifetime beyond the call.
+    if unsafe { libc::chdir(c"/".as_ptr()) } == -1 { return Err(io::Error::last_os_error()); }
+    // SAFETY: the detached old-root path is fixed and NUL-terminated.
+    if unsafe { libc::umount2(c"/.orbit-old-root".as_ptr(), libc::MNT_DETACH) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    std::fs::remove_dir("/.orbit-old-root")
+}
+
+pub fn ensure_root_is_not_host_root(root: &Path) -> io::Result<PathBuf> {
+    let canonical = root.canonicalize()?;
+    if canonical == Path::new("/") {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "refusing to use host root as container root"));
+    }
+    Ok(canonical)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn rejects_relative_overlay_paths() {
+        let error = mount_overlay(Path::new("lower"), Path::new("/u"), Path::new("/w"), Path::new("/m"))
+            .expect_err("relative path must be rejected before mount");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+    #[test] fn refuses_host_root_as_new_root() {
+        let error = ensure_root_is_not_host_root(Path::new("/")).expect_err("host root must be rejected");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+}

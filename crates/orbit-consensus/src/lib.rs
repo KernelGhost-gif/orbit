@@ -1,0 +1,166 @@
+#![deny(warnings)]
+use orbit_core::FencingToken;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use thiserror::Error;
+const MAGIC: [u8; 4] = *b"ORBW";
+const HEADER_LEN: usize = 28;
+const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Error)]
+pub enum WalError {
+    #[error("WAL I/O error: {0}")] Io(#[from] io::Error),
+    #[error("WAL record checksum mismatch at byte offset {0}")] Checksum(u64),
+    #[error("WAL record sequence is not strictly increasing")] Sequence,
+    #[error("WAL record exceeds configured maximum")] TooLarge,
+    #[error("append is only permitted on a leader")] NotLeader,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WalRecord { pub term: u64, pub index: u64, pub payload: Vec<u8> }
+#[derive(Debug)]
+pub struct Wal { file: File, records: Vec<WalRecord> }
+
+impl Wal {
+    pub fn open(path: &Path) -> Result<Self, WalError> {
+        let mut file = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
+        let records = recover(&mut file)?;
+        file.seek(SeekFrom::End(0))?;
+        Ok(Self { file, records })
+    }
+    pub fn records(&self) -> &[WalRecord] { &self.records }
+    pub fn append(&mut self, term: u64, index: u64, payload: &[u8]) -> Result<(), WalError> {
+        if payload.len() > MAX_RECORD_BYTES || payload.len() > u32::MAX as usize { return Err(WalError::TooLarge); }
+        if let Some(last) = self.records.last() {
+            if index <= last.index || term < last.term { return Err(WalError::Sequence); }
+        }
+        let mut header = Vec::with_capacity(HEADER_LEN);
+        header.extend_from_slice(&MAGIC);
+        header.extend_from_slice(&term.to_le_bytes());
+        header.extend_from_slice(&index.to_le_bytes());
+        header.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        header.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
+        self.file.write_all(&header)?;
+        self.file.write_all(payload)?;
+        self.file.sync_data()?;
+        self.records.push(WalRecord { term, index, payload: payload.to_vec() });
+        Ok(())
+    }
+}
+
+fn read_until_eof(reader: &mut File, buffer: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match reader.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(count) => filled += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
+}
+
+fn recover(file: &mut File) -> Result<Vec<WalRecord>, WalError> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut records: Vec<WalRecord> = Vec::new();
+    loop {
+        let offset = file.stream_position()?;
+        let mut header = [0_u8; HEADER_LEN];
+        let header_bytes = read_until_eof(file, &mut header)?;
+        if header_bytes == 0 { break; }
+        if header_bytes != HEADER_LEN { file.set_len(offset)?; break; }
+        if header[0..4] != MAGIC { return Err(WalError::Io(io::Error::new(io::ErrorKind::InvalidData, "invalid WAL magic"))); }
+        let term = u64::from_le_bytes(header[4..12].try_into().map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?);
+        let index = u64::from_le_bytes(header[12..20].try_into().map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?);
+        let length = u32::from_le_bytes(header[20..24].try_into().map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?) as usize;
+        let checksum = u32::from_le_bytes(header[24..28].try_into().map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?);
+        if length > MAX_RECORD_BYTES { return Err(WalError::TooLarge); }
+        let mut payload = vec![0_u8; length];
+        let payload_bytes = read_until_eof(file, &mut payload)?;
+        if payload_bytes != length { file.set_len(offset)?; break; }
+        if crc32fast::hash(&payload) != checksum { return Err(WalError::Checksum(offset)); }
+        if let Some(last) = records.last() {
+            if index <= last.index || term < last.term { return Err(WalError::Sequence); }
+        }
+        records.push(WalRecord { term, index, payload });
+    }
+    file.seek(SeekFrom::End(0))?;
+    Ok(records)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Role { Follower, Candidate, Leader }
+#[derive(Clone, Debug)]
+pub struct RaftNode {
+    id: String,
+    members: usize,
+    term: u64,
+    voted_for: Option<String>,
+    role: Role,
+    votes: usize,
+    committed_index: u64,
+}
+impl RaftNode {
+    pub fn new(id: impl Into<String>, members: usize) -> io::Result<Self> {
+        let id = id.into();
+        if id.is_empty() || members == 0 || members & 1 == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "node ID and odd non-zero membership are required"));
+        }
+        Ok(Self { id, members, term: 0, voted_for: None, role: Role::Follower, votes: 0, committed_index: 0 })
+    }
+    pub fn start_pre_vote(&self) -> u64 { self.term.saturating_add(1) }
+    pub fn start_election(&mut self) -> u64 {
+        self.term = self.term.saturating_add(1);
+        self.role = Role::Candidate;
+        self.voted_for = Some(self.id.clone());
+        self.votes = 1;
+        self.term
+    }
+    pub fn record_vote(&mut self, term: u64, granted: bool) -> bool {
+        if self.role != Role::Candidate || term != self.term || !granted { return false; }
+        self.votes = self.votes.saturating_add(1);
+        if self.votes >= self.members / 2 + 1 { self.role = Role::Leader; return true; }
+        false
+    }
+    pub fn observe_higher_term(&mut self, term: u64) {
+        if term > self.term {
+            self.term = term;
+            self.voted_for = None;
+            self.role = Role::Follower;
+            self.votes = 0;
+        }
+    }
+    pub fn role(&self) -> Role { self.role }
+    pub fn term(&self) -> u64 { self.term }
+    pub fn committed_index(&self) -> u64 { self.committed_index }
+    pub fn fencing_token(&self, index: u64) -> FencingToken { FencingToken { term: self.term, index } }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn temp_path() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("orbit-wal-{}-{}.wal", std::process::id(), std::thread::current().name().unwrap_or("test")))
+    }
+    #[test] fn wal_recovers_records_and_truncates_torn_tail() {
+        let path = temp_path();
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut wal = Wal::open(&path).expect("open WAL");
+            wal.append(1, 1, b"create workload").expect("append");
+        }
+        OpenOptions::new().append(true).open(&path).expect("open tail").write_all(b"OR").expect("write torn tail");
+        let wal = Wal::open(&path).expect("recover WAL");
+        assert_eq!(wal.records().len(), 1);
+        assert_eq!(wal.records()[0].payload, b"create workload");
+        std::fs::remove_file(path).expect("remove WAL");
+    }
+    #[test] fn election_requires_a_majority() {
+        let mut node = RaftNode::new("node-a", 3).expect("node");
+        let term = node.start_election();
+        assert!(!node.record_vote(term, true));
+        assert!(node.record_vote(term, true));
+        assert_eq!(node.role(), Role::Leader);
+    }
+}

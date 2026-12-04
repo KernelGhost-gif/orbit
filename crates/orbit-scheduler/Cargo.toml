@@ -1,0 +1,12 @@
+[package]
+name = "orbit-scheduler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+[[bench]]
+name = "scheduler"
+harness = false
+[dependencies]
+orbit-core = { path = "../orbit-core" }
+serde.workspace = true

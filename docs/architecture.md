@@ -1,0 +1,50 @@
+# ORBIT architecture
+
+## Current implementation boundary
+
+ORBIT is an experimental Linux-native runtime and orchestration research project. The repository contains independently testable primitives, not a production replacement for Docker or Kubernetes. This release does not claim successful container creation, multi-host scheduling, full Raft safety, VXLAN operation, or persistent-volume failover.
+
+## Process and trust boundaries
+
+The intended runtime has three process roles:
+
+1. The unprivileged API/control plane accepts declarative workload state and emits versioned commands.
+2. A privileged node supervisor performs kernel operations. Tokio worker threads must never call fork and then run Rust code in the child.
+3. A single-threaded re-exec helper starts as a fresh executable image and performs namespace, mount, cgroup, capability and seccomp setup before execve of the workload.
+
+The re-exec design is required because allocator, libc and runtime locks may be held by other threads at fork time. The current namespace crate exposes the child-side unshare and parent-side user-map primitives; a race-free clone3/eventfd/pipe supervisor and full handshake are not yet integrated.
+
+## Kernel isolation primitives
+
+- orbit-namespaces provides the namespace flag set and uid/gid map writer.
+- orbit-cgroups writes cpu.max, memory.max, memory.swap.max and pids.max and exposes process attachment.
+- orbit-filesystem provides private mount propagation, OverlayFS mount validation, proc/sys mount helpers, and pivot-root detachment.
+- orbit-runtime builds an architecture-gated seccomp-BPF deny filter, drops capabilities, closes inherited descriptors, forwards signals, and reaps exited children.
+
+These functions require Linux and the corresponding kernel configuration/privileges. They are not called automatically by the CLI. The seccomp filter is a deny-list foundation, not a complete allow-list; it must not be treated as sufficient hostile-workload isolation by itself.
+
+## Image layers and filesystem safety
+
+orbit-image normalizes archive member paths and classifies OCI whiteout markers. It does not yet extract OCI tarballs or validate symlink/hardlink targets using race-free openat2 RESOLVE_BENEATH and RESOLVE_NO_MAGICLINKS operations. Do not process untrusted layers using a generic filesystem extraction routine.
+
+## Networking
+
+orbit-network implements Netlink message framing/ACK validation and deterministic IPv4 pool allocation. It does not yet issue RTM_NEWLINK/RTM_NEWADDR/RTM_NEWROUTE operations, create veth/bridge/VXLAN devices, configure forwarding, or provide DNS. Those operations need explicit rollback and namespace-FD ownership.
+
+## Consensus and durability
+
+The WAL frame is magic[4] | term[u64 LE] | index[u64 LE] | length[u32 LE] | crc32[u32 LE] | payload. Each append writes the frame and calls sync_data. Recovery truncates incomplete tail headers/payloads and rejects a complete record with a bad CRC or non-monotonic sequence.
+
+The included RaftNode models a small election transition only. It is not a complete Raft implementation: AppendEntries replication, conflict backtracking, PreVote quorum rules, commit advancement, snapshots, membership changes, and ReadIndex are not implemented. The protobuf contract records the planned service surface but is not generated into a running gRPC server.
+
+## Scheduling and reconciliation
+
+The scheduler filters unhealthy or infeasible nodes, applies anti-affinity keys, and scores bin-pack or spread placements with CPU, memory, disk, latency, and priority. The control-plane reconciler produces start/stop/restart actions; it does not execute them or maintain durable desired-state revisions.
+
+## API and dashboard
+
+The API crate exposes health, metrics, and a WebSocket heartbeat endpoint. The dashboard is a UI scaffold displaying demonstration topology data; it is not connected to an authenticated telemetry stream.
+
+## Durability and concurrency requirements
+
+Persisted fencing comparisons use (term,index) lexicographic ordering. SQLite uses WAL mode and synchronous=FULL; stale tokens are rejected inside a write transaction. Production still requires durable Raft commit before issuing fences, authenticated node identity, clock-independent liveness policy, lease expiry rules, and idempotent command execution.

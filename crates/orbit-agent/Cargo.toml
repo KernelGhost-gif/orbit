@@ -1,0 +1,10 @@
+[package]
+name = "orbit-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+[dependencies]
+rusqlite.workspace = true
+orbit-core = { path = "../orbit-core" }
+thiserror.workspace = true

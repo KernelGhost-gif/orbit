@@ -1,0 +1,66 @@
+name: ORBIT CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  rust:
+    name: Rust ${{ matrix.arch }} checks
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64-musl
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - arch: aarch64-gnu
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: rustfmt, clippy
+      - name: Install musl linker
+        if: matrix.arch == 'x86_64-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Format Rust sources in the runner
+        run: cargo fmt --all
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Unit and integration tests
+        run: cargo test --workspace
+      - name: Release target build
+        if: matrix.arch == 'x86_64-musl'
+        run: CC=musl-gcc cargo build --workspace --release --target ${{ matrix.target }}
+      - name: Native ARM64 release build
+        if: matrix.arch == 'aarch64-gnu'
+        run: cargo build --workspace --release --target ${{ matrix.target }}
+  dashboard:
+    name: Dashboard strict TypeScript build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: dashboard/package.json
+      - working-directory: dashboard
+        run: npm install
+      - working-directory: dashboard
+        run: npm run build
+  source-audit:
+    name: Source safety audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/security-audit.sh

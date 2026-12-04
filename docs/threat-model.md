@@ -1,0 +1,42 @@
+# ORBIT threat model
+
+## Assets
+
+Host kernel integrity, host filesystems, node credentials, workload data, persistent-volume ownership, cluster membership, committed control-plane state, and fencing-token correctness.
+
+## Adversaries
+
+A workload may attempt namespace escape, mount or procfs abuse, capability escalation, syscall abuse, resource exhaustion, symlink traversal during image unpack, PID 1 zombie exhaustion, or exploitation of inherited descriptors. A network peer may delay, reorder, duplicate, replay, or selectively drop messages. A stale supervisor may continue running after leadership changes. Storage may be torn by process termination or power loss.
+
+## Security invariants
+
+1. Never execute workload code in a post-fork child of a multithreaded Tokio process. Use a single-threaded re-exec helper.
+2. Install uid/gid maps and attach the stopped child to its cgroup before allowing it to execute.
+3. Make mount propagation private before constructing the root filesystem.
+4. Never accept the host root as a container root.
+5. Untrusted layer extraction must remain beneath a directory FD and reject symlinks/magic links; lexical path checks alone do not prevent TOCTOU races.
+6. Reduce capabilities and inherited descriptors before workload exec.
+7. Validate the seccomp audit architecture before interpreting syscall numbers.
+8. Reject a stale (term,index) fencing token after a newer token has been persisted.
+9. A WAL record becomes visible to consensus only after its durability barrier succeeds.
+10. A node must not be considered healthy merely because its local clock has not expired.
+
+## Implemented controls
+
+Identifier validation, namespace-map writing, cgroup controller writes, private mount and pivot-root helpers, path normalization and OCI whiteout classification, seccomp architecture discrimination, capability dropping, descriptor closing, WAL CRC/torn-tail recovery, monotonic fencing checks in SQLite, and resource-aware placement.
+
+## Known gaps and residual risks
+
+- No complete clone3/re-exec parent-child handshake or pidfd supervisor exists.
+- No verified mount namespace teardown, /dev construction, read-only /sys behavior, or PID 1 lifecycle integration test exists.
+- The seccomp filter is a short deny-list and is not a default-deny profile.
+- OCI layer symlink/hardlink extraction is not implemented.
+- Raw Netlink encoding exists, but no privileged network configuration path is connected.
+- The election model is not Raft; replication, quorum commit, snapshot install, ReadIndex, and joint consensus are absent.
+- API endpoints have no mutual TLS, authentication, authorization, rate limits, or audit log.
+- Telemetry and dashboard sample state are not authenticated live cluster data.
+- Volume fencing is a local SQLite check, not a distributed storage fencing mechanism.
+
+## Release stance
+
+Do not run untrusted production workloads or store irreplaceable data on ORBIT. Run privileged tests only in disposable VMs. A green build does not prove kernel isolation or distributed safety.

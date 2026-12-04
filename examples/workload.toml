@@ -1,0 +1,15 @@
+[workload]
+id = "hello-orbit"
+image = "alpine:3.20"
+command = ["/bin/echo", "ORBIT workload specification example"]
+replicas = 2
+strategy = "spread"
+[resources]
+cpu_millis = 250
+memory_bytes = 268435456
+disk_bytes = 1073741824
+[health]
+kind = "exec"
+command = ["/bin/true"]
+interval_seconds = 10
+failure_threshold = 3
