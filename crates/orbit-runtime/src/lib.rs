@@ -10,6 +10,7 @@ use std::ffi::{c_void, CString, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -106,13 +107,12 @@ fn install_forwarders(handler: extern "C" fn(libc::c_int)) -> io::Result<()> {
 }
 
 fn set_parent_death_signal(signal: libc::c_int) -> io::Result<()> {
-    // SAFETY: PR_SET_PDEATHSIG takes scalar arguments only.
+    // SAFETY: getppid and PR_SET_PDEATHSIG take no pointer arguments.
+    let parent_pid = unsafe { libc::getppid() };
     if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, signal, 0, 0, 0) } == -1 {
         return Err(io::Error::last_os_error());
     }
-    // A parent can die before PR_SET_PDEATHSIG is installed. Detect that race.
-    // SAFETY: getppid has no pointer arguments.
-    if unsafe { libc::getppid() } == 1 {
+    if unsafe { libc::getppid() } != parent_pid {
         return Err(io::Error::new(io::ErrorKind::BrokenPipe, "runtime parent exited during startup"));
     }
     Ok(())
@@ -232,10 +232,20 @@ fn child_mount_setup(config: &ChildConfig) -> io::Result<()> {
     for device in ["null", "zero", "random", "urandom", "tty"] {
         let source = Path::new("/dev").join(device);
         let target = merged.join("dev").join(device);
-        if source.exists() && !target.exists() {
-            fs::File::create(&target)?;
-        }
         if source.exists() {
+            match fs::symlink_metadata(&target) {
+                Ok(metadata) if metadata.file_type().is_symlink() || metadata.is_file() => fs::remove_file(&target)?,
+                Ok(metadata) if metadata.is_dir() => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("device target {} is a directory", target.display()))),
+                Ok(_) => fs::remove_file(&target)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o666)
+                .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+                .open(&target)?;
             bind_mount(&source, &target, false)?;
         }
     }
@@ -359,13 +369,109 @@ fn child_main(config: &ChildConfig) -> io::Result<i32> {
     supervise_workload(&config.command)
 }
 
+
+const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
+const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7;
+const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+
+fn audit_arch() -> io::Result<u32> {
+    #[cfg(target_arch = "x86_64")]
+    { let _ = AUDIT_ARCH_AARCH64; Ok(AUDIT_ARCH_X86_64) }
+    #[cfg(target_arch = "aarch64")]
+    { let _ = AUDIT_ARCH_X86_64; Ok(AUDIT_ARCH_AARCH64) }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    { Err(io::Error::new(io::ErrorKind::Unsupported, "only x86_64 and AArch64 are supported")) }
+}
+
+pub fn seccomp_filter() -> io::Result<Vec<libc::sock_filter>> {
+    const BPF_LD_W_ABS: u16 = 0x20;
+    const BPF_JMP_JEQ_K: u16 = 0x15;
+    const BPF_RET_K: u16 = 0x06;
+    let mut filter = vec![
+        libc::sock_filter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 4 },
+        libc::sock_filter { code: BPF_JMP_JEQ_K, jt: 1, jf: 0, k: audit_arch()? },
+        libc::sock_filter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_KILL_PROCESS },
+        libc::sock_filter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 0 },
+    ];
+    let denied = [
+        libc::SYS_mount as u32,
+        libc::SYS_umount2 as u32,
+        libc::SYS_pivot_root as u32,
+        libc::SYS_ptrace as u32,
+        libc::SYS_bpf as u32,
+        libc::SYS_kexec_load as u32,
+        libc::SYS_open_by_handle_at as u32,
+        libc::SYS_init_module as u32,
+        libc::SYS_finit_module as u32,
+        libc::SYS_delete_module as u32,
+    ];
+    for syscall in denied {
+        filter.push(libc::sock_filter { code: BPF_JMP_JEQ_K, jt: 0, jf: 1, k: syscall });
+        filter.push(libc::sock_filter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ERRNO | libc::EPERM as u32,
+        });
+    }
+    filter.push(libc::sock_filter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW });
+    Ok(filter)
+}
+
+pub fn install_seccomp() -> io::Result<()> {
+    let mut filter = seccomp_filter()?;
+    let length = u16::try_from(filter.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "seccomp program exceeds u16 length"))?;
+    let mut program = libc::sock_fprog { len: length, filter: filter.as_mut_ptr() };
+    // SAFETY: PR_SET_NO_NEW_PRIVS takes scalar arguments only.
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: program and its filter buffer outlive the prctl call.
+    if unsafe { libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &mut program as *mut _ as libc::c_ulong, 0, 0) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn drop_all_capabilities() -> io::Result<()> {
+    #[repr(C)]
+    struct CapHeader { version: u32, pid: i32 }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CapData { effective: u32, permitted: u32, inheritable: u32 }
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+
+    for capability in 0..=40 {
+        // SAFETY: PR_CAPBSET_DROP accepts the capability index as a scalar.
+        let result = unsafe { libc::prctl(libc::PR_CAPBSET_DROP, capability, 0, 0, 0) };
+        if result == -1 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EINVAL) {
+                return Err(error);
+            }
+        }
+    }
+    let header = CapHeader { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
+    let data = [CapData { effective: 0, permitted: 0, inheritable: 0 }; 2];
+    // SAFETY: header and data follow the Linux capset v3 ABI and are valid for syscall duration.
+    if unsafe { libc::syscall(libc::SYS_capset, &header, data.as_ptr()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn orbit_runtime_close_fds_and_drop_privileges() -> io::Result<()> {
-    orbit_close_and_drop()
+    close_inherited_fds()?;
+    drop_all_capabilities()?;
+    install_seccomp()
 }
 
 fn orbit_close_and_drop() -> io::Result<()> {
     // Container stdio is preserved; every inherited descriptor at or above 3 is closed.
-    orbit_runtime::close_inherited_fds()?;
+    close_inherited_fds()?;
     orbit_runtime::drop_all_capabilities()?;
     orbit_runtime::install_seccomp()
 }
