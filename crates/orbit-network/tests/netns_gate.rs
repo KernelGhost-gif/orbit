@@ -1,11 +1,11 @@
 #![deny(warnings)]
 use orbit_network::{attach_container_veth, forward_tcp, forward_udp, NetlinkRoute, ServiceDns};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream as StdTcpStream, UdpSocket};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UdpSocket as TokioUdpSocket;
+use tokio::net::{TcpStream, UdpSocket as TokioUdpSocket};
 
 struct NamespaceHelper {
     child: Child,
@@ -173,7 +173,7 @@ fn two_network_namespaces_resolve_services_exchange_packets_and_accept_host_forw
     });
 
     // Ask the namespace server to stop; it echoes the token before exiting.
-    let mut stop = TcpStream::connect((server_ip, 9000)).expect("connect namespace server shutdown");
+    let mut stop = StdTcpStream::connect((server_ip, 9000)).expect("connect namespace server shutdown");
     stop.write_all(b"ORBIT_STOP").expect("send server shutdown");
     let mut stop_reply = [0_u8; 10];
     stop.read_exact(&mut stop_reply).expect("read server shutdown echo");
