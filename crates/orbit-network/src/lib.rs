@@ -337,8 +337,8 @@ impl NetlinkRoute {
         let mut payload = vec![0_u8; 8];
         payload[0] = libc::AF_INET as u8;
         payload[1] = prefix;
-        payload[4] = RT_SCOPE_UNIVERSE;
-        payload[4 + 4..8].copy_from_slice(&index.to_ne_bytes());
+        payload[3] = RT_SCOPE_UNIVERSE;
+        payload[4..8].copy_from_slice(&index.to_ne_bytes());
         let octets = address.octets();
         append_attr(&mut payload, IFA_ADDRESS, &octets)?;
         append_attr(&mut payload, IFA_LOCAL, &octets)?;
