@@ -17,6 +17,7 @@ orbit-network = { path = "../orbit-network" }
 
 [dev-dependencies]
 libc.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true
