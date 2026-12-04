@@ -359,7 +359,8 @@ impl NetlinkRoute {
         };
         let payload = Self::link_message(index, 0, 0);
         match self.transact(RTM_DELLINK, 0, &payload) {
-            Ok(()) | Err(NetlinkError::Kernel(code)) if code == libc::ENODEV || code == libc::ENXIO => Ok(()),
+            Ok(()) => Ok(()),
+            Err(NetlinkError::Kernel(code)) if code == libc::ENODEV || code == libc::ENXIO => Ok(()),
             Err(error) => Err(error),
         }
     }
