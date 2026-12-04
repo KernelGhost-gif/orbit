@@ -60,7 +60,13 @@ impl Ipv4Pool {
         }
         None
     }
-    pub fn release(&mut self, address: Ipv4Addr) -> bool { self.allocated.remove(&address) }
+    pub fn release(&mut self, address: Ipv4Addr) -> bool {
+        let released = self.allocated.remove(&address);
+        if released {
+            self.cursor = u32::from(address);
+        }
+        released
+    }
     pub fn allocated_count(&self) -> usize { self.allocated.len() }
 }
 

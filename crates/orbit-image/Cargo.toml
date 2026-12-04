@@ -5,5 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 [dependencies]
-orbit-core = { path = "../orbit-core" }
 thiserror.workspace = true
+
+[lints]
+workspace = true

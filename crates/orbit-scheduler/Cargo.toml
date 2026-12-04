@@ -10,3 +10,6 @@ harness = false
 [dependencies]
 orbit-core = { path = "../orbit-core" }
 serde.workspace = true
+
+[lints]
+workspace = true

@@ -11,3 +11,6 @@ orbit-core = { path = "../crates/orbit-core" }
 orbit-image = { path = "../crates/orbit-image" }
 orbit-network = { path = "../crates/orbit-network" }
 orbit-scheduler = { path = "../crates/orbit-scheduler" }
+
+[lints]
+workspace = true

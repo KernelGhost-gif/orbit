@@ -36,9 +36,9 @@ pub fn classify_whiteout(path: &Path) -> Result<(PathBuf, Whiteout), LayerError>
     let Some(name) = normalized.file_name().and_then(|name| name.to_str()).map(str::to_owned) else {
         return Ok((normalized, Whiteout::None));
     };
-    let parent = normalized.parent().unwrap_or_else(|| Path::new(""));
+    let parent = normalized.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
     if name == ".wh..wh..opq" {
-        return Ok((parent.to_path_buf(), Whiteout::OpaqueDirectory(parent.to_path_buf())));
+        return Ok((parent.clone(), Whiteout::OpaqueDirectory(parent)));
     }
     if let Some(target) = name.strip_prefix(".wh.") {
         if target.is_empty() || target == "." || target == ".." { return Err(LayerError::UnsafePath); }

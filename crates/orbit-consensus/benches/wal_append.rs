@@ -10,7 +10,7 @@ fn main() {
     let iterations = 1_000_u64;
     let started = Instant::now();
     for index in 1..=iterations {
-        black_box(wal.append(1, index, black_box(&payload)).expect("durable WAL append"));
+        wal.append(1, index, black_box(&payload)).expect("durable WAL append");
     }
     let elapsed = started.elapsed();
     println!("WAL durable appends: {iterations}; total_ms: {:.3}; ms_per_append: {:.6}", elapsed.as_secs_f64() * 1000.0, elapsed.as_secs_f64() * 1000.0 / iterations as f64);

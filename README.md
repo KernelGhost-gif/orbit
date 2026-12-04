@@ -70,7 +70,7 @@ The seccomp filter is a deny-list baseline, not a complete allow-list. The image
 
 ## Verification
 
-GitHub Actions checks formatting, Clippy with warnings denied, workspace tests, dashboard TypeScript, source-level safety invariants, and architecture builds for x86_64-musl and native AArch64 GNU/Linux.
+GitHub Actions checks formatting, Clippy with warnings denied, workspace tests, dashboard TypeScript, source-level safety invariants, and architecture builds for x86_64-musl and native AArch64 GNU/Linux. The active CI run is the authority for a given commit; a source edit after a run requires a new run.
 
 The CI matrix is not a privileged integration environment. No claim is made that the Alpine container gate, three-node failure recovery, container escape probes, or Jepsen-style partition suite currently pass. Benchmarks report local primitive latency only and must be accompanied by host metadata before being used as performance claims.
 

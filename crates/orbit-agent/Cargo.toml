@@ -8,3 +8,6 @@ rust-version.workspace = true
 rusqlite.workspace = true
 orbit-core = { path = "../orbit-core" }
 thiserror.workspace = true
+
+[lints]
+workspace = true
