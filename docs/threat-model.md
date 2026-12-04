@@ -27,7 +27,7 @@ Identifier validation, namespace-map writing, cgroup controller writes, private 
 
 ## Known gaps and residual risks
 
-- No complete clone3/re-exec parent-child handshake or pidfd supervisor exists.
+- The parent/child handshake uses two pipes and a direct child PID rather than pidfds; startup races are bounded by the parent-death signal and synchronous wait/cleanup.
 - No verified mount namespace teardown, /dev construction, read-only /sys behavior, or PID 1 lifecycle integration test exists.
 - The seccomp filter is a short deny-list and is not a default-deny profile.
 - OCI layer symlink/hardlink extraction is not implemented.
