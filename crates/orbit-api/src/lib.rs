@@ -5,7 +5,6 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::Router;
-use futures_util::SinkExt;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::net::TcpListener;
