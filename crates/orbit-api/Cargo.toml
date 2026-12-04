@@ -6,7 +6,6 @@ license.workspace = true
 rust-version.workspace = true
 [dependencies]
 axum.workspace = true
-futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
