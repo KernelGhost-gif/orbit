@@ -1187,6 +1187,9 @@ mod tests {
         assert_eq!(a.commit_index(), index);
         assert_eq!(b.commit_index(), index);
         assert_eq!(a.last_applied(), index);
+        let applied = a.drain_applied();
+        assert_eq!(applied.iter().map(|entry| entry.index).collect::<Vec<_>>(), vec![1, 2]);
+        assert!(a.drain_applied().is_empty(), "committed entries must be drained exactly once");
 
         let read = a.read_index(77).expect("read index");
         assert_eq!(read.commit_index, index);
