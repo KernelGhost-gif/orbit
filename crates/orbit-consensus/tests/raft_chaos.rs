@@ -67,6 +67,15 @@ fn elect_a(
     let vote_response = b.handle_request_vote(&vote_request, local_time(now, skew_b)).expect("B handles vote");
     assert!(a.record_vote_response("b", &vote_response, local_time(now, skew_a)).expect("A records vote"));
     assert_eq!(a.role(), RaftRole::Leader);
+    // Replicate and commit the leader's current-term no-op before proposing commands.
+    let initial = a.append_entries_for("b", 128).expect("A sends leader no-op");
+    let initial_response = b.handle_append_entries(&initial, local_time(now + 1, skew_b))
+        .expect("B accepts leader no-op");
+    a.record_append_response("b", &initial_response).expect("A commits leader no-op");
+    let heartbeat = a.heartbeat_for("b").expect("A confirms no-op commit");
+    let heartbeat_response = b.handle_append_entries(&heartbeat, local_time(now + 2, skew_b))
+        .expect("B receives no-op commit index");
+    a.record_append_response("b", &heartbeat_response).expect("A confirms heartbeat");
 }
 
 fn deliver_to_b(
