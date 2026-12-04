@@ -21,7 +21,7 @@ The re-exec design is required because allocator, libc and runtime locks may be 
 - orbit-filesystem provides private mount propagation, OverlayFS mount validation, proc/sys mount helpers, and pivot-root detachment.
 - orbit-runtime builds an architecture-gated seccomp-BPF deny filter, drops capabilities, closes inherited descriptors, forwards signals, and reaps exited children.
 
-These functions require Linux and the corresponding kernel configuration/privileges. They are not called automatically by the CLI. The seccomp filter is a deny-list foundation, not a complete allow-list; it must not be treated as sufficient hostile-workload isolation by itself.
+These functions require Linux and the corresponding kernel configuration/privileges. The `orbit run` CLI calls them through the re-exec helper. The sysfs tree is recursively made read-only with `mount_setattr(AT_RECURSIVE)`; the seccomp filter is a deny-list baseline, not a complete allow-list, and must not be treated as sufficient hostile-workload isolation by itself.
 
 ## Image layers and filesystem safety
 
