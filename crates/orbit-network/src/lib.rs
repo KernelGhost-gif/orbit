@@ -4,7 +4,6 @@ use std::ffi::CString;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -295,8 +294,9 @@ impl NetlinkRoute {
         append_attr(&mut info, IFLA_INFO_KIND, b"veth\0")?;
         append_nested_attr(&mut info, IFLA_INFO_DATA, &veth_data)?;
 
+        let host_name_c = CString::new(host_name).map_err(|_| NetlinkError::InvalidInterfaceName)?;
         let mut payload = Self::link_message(0, 0, 0);
-        append_attr(&mut payload, IFLA_IFNAME, host_name.as_bytes())?;
+        append_attr(&mut payload, IFLA_IFNAME, host_name_c.as_bytes_with_nul())?;
         append_nested_attr(&mut payload, IFLA_LINKINFO, &info)?;
         self.transact(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &payload)?;
         Ok((Self::ifindex(host_name)?, Self::ifindex(peer_name)?))
@@ -377,8 +377,9 @@ impl NetlinkRoute {
         let mut info = Vec::new();
         append_attr(&mut info, IFLA_INFO_KIND, b"vxlan\0")?;
         append_nested_attr(&mut info, IFLA_INFO_DATA, &data)?;
+        let interface_name = CString::new(name).map_err(|_| NetlinkError::InvalidInterfaceName)?;
         let mut payload = Self::link_message(0, 0, 0);
-        append_attr(&mut payload, IFLA_IFNAME, name.as_bytes())?;
+        append_attr(&mut payload, IFLA_IFNAME, interface_name.as_bytes_with_nul())?;
         append_nested_attr(&mut payload, IFLA_LINKINFO, &info)?;
         self.transact(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &payload)?;
         Self::ifindex(name)
