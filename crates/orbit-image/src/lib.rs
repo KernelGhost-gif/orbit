@@ -36,12 +36,20 @@ pub enum Whiteout {
     OpaqueDirectory(PathBuf),
 }
 
-pub fn normalize_layer_path(path: &Path) -> Result<PathBuf, ImageError> {
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum LayerError {
+    #[error("archive path is absolute or escapes its extraction root")]
+    UnsafePath,
+    #[error("archive path is empty")]
+    EmptyPath,
+}
+
+pub fn normalize_layer_path(path: &Path) -> Result<PathBuf, LayerError> {
     if path.as_os_str().is_empty() {
-        return Err(ImageError::UnsafeArchive("empty archive path".to_owned()));
+        return Err(LayerError::EmptyPath);
     }
     if path.is_absolute() {
-        return Err(ImageError::UnsafeArchive(path.display().to_string()));
+        return Err(LayerError::UnsafePath);
     }
     let mut normalized = PathBuf::new();
     for component in path.components() {
@@ -49,18 +57,18 @@ pub fn normalize_layer_path(path: &Path) -> Result<PathBuf, ImageError> {
             Component::Normal(part) => normalized.push(part),
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(ImageError::UnsafeArchive(path.display().to_string()));
+                return Err(LayerError::UnsafePath);
             }
         }
     }
     if normalized.as_os_str().is_empty() {
-        Err(ImageError::UnsafeArchive("empty normalized archive path".to_owned()))
+        Err(LayerError::EmptyPath)
     } else {
         Ok(normalized)
     }
 }
 
-pub fn classify_whiteout(path: &Path) -> Result<(PathBuf, Whiteout), ImageError> {
+pub fn classify_whiteout(path: &Path) -> Result<(PathBuf, Whiteout), LayerError> {
     let normalized = normalize_layer_path(path)?;
     let Some(name) = normalized.file_name().and_then(|name| name.to_str()).map(str::to_owned) else {
         return Ok((normalized, Whiteout::None));
@@ -71,7 +79,7 @@ pub fn classify_whiteout(path: &Path) -> Result<(PathBuf, Whiteout), ImageError>
     }
     if let Some(target) = name.strip_prefix(".wh.") {
         if target.is_empty() || target == "." || target == ".." {
-            return Err(ImageError::UnsafeArchive(path.display().to_string()));
+            return Err(LayerError::UnsafePath);
         }
         return Ok((normalized, Whiteout::Remove(parent.join(target))));
     }
