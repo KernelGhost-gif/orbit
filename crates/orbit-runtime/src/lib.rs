@@ -194,7 +194,7 @@ fn create_cgroup(root: &Path, limits: RuntimeLimits, helper_pid: u32) -> io::Res
     )
 }
 
-fn prepare_state(rootfs: &Path, state_dir: &Path) -> io::Result<(PathBuf, PathBuf, PathBuf)> {
+fn prepare_state(rootfs: &Path, state_dir: &Path) -> io::Result<(PathBuf, PathBuf, PathBuf, PathBuf)> {
     let rootfs = rootfs.canonicalize()?;
     if rootfs == Path::new("/") {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "host root cannot be used as a container rootfs"));
@@ -632,7 +632,7 @@ fn init_process(rootfs: &Path, state_dir: &Path, limits: RuntimeLimits, command:
     // SAFETY: stack is a dedicated writable child stack and child_config remains alive.
     let child_pid = unsafe {
         libc::clone(
-            Some(child_entry),
+            child_entry,
             stack_top,
             REQUIRED_NAMESPACE_FLAGS | libc::SIGCHLD,
             (&*child_config as *const ChildConfig).cast_mut().cast(),
