@@ -1,6 +1,6 @@
 # ORBIT
 
-**ORBIT** is a Linux-native container-runtime and distributed-orchestration research project written in Rust 2024. It is designed around direct Linux kernel interfaces, explicit durability, monotonic fencing, and a clear process boundary between the control plane and privileged node operations.
+**ORBIT** is a Linux-native container-runtime and distributed-orchestration research project written in Rust 2024. This repository is an active engineering prototype; API compatibility and on-disk formats are not yet stable. It is designed around direct Linux kernel interfaces, explicit durability, monotonic fencing, and a clear process boundary between the control plane and privileged node operations.
 
 > **Status: experimental foundation. Not a Docker or Kubernetes replacement yet.**
 >
