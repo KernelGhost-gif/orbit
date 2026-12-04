@@ -22,6 +22,7 @@ const NLM_F_ACK: u16 = 4;
 const NLM_F_EXCL: u16 = 0x200;
 const NLM_F_CREATE: u16 = 0x400;
 const RTM_NEWLINK: u16 = 16;
+const RTM_SETLINK: u16 = 19;
 const RTM_DELLINK: u16 = 17;
 const RTM_NEWADDR: u16 = 20;
 const RTM_NEWROUTE: u16 = 24;
@@ -321,7 +322,15 @@ impl NetlinkRoute {
     pub fn set_link_up(&self, name: &str) -> Result<(), NetlinkError> {
         let index = Self::ifindex(name)? as i32;
         let payload = Self::link_message(index, libc::IFF_UP as u32, libc::IFF_UP as u32);
-        self.transact(RTM_NEWLINK, 0, &payload)
+        self.transact(RTM_SETLINK, 0, &payload)
+    }
+
+    pub fn rename_link(&self, current_name: &str, new_name: &str) -> Result<(), NetlinkError> {
+        let index = Self::ifindex(current_name)? as i32;
+        let new_name = CString::new(new_name).map_err(|_| NetlinkError::InvalidInterfaceName)?;
+        let mut payload = Self::link_message(index, 0, 0);
+        append_attr(&mut payload, IFLA_IFNAME, new_name.as_bytes_with_nul())?;
+        self.transact(RTM_SETLINK, 0, &payload)
     }
 
     pub fn set_master(&self, name: &str, master: &str) -> Result<(), NetlinkError> {
@@ -329,14 +338,14 @@ impl NetlinkRoute {
         let master_index = Self::ifindex(master)?;
         let mut payload = Self::link_message(index, 0, 0);
         append_attr(&mut payload, IFLA_MASTER, &master_index.to_ne_bytes())?;
-        self.transact(RTM_NEWLINK, 0, &payload)
+        self.transact(RTM_SETLINK, 0, &payload)
     }
 
     pub fn move_link_to_pid(&self, name: &str, pid: u32) -> Result<(), NetlinkError> {
         let index = Self::ifindex(name)? as i32;
         let mut payload = Self::link_message(index, 0, 0);
         append_attr(&mut payload, IFLA_NET_NS_PID, &pid.to_ne_bytes())?;
-        self.transact(RTM_NEWLINK, 0, &payload)
+        self.transact(RTM_SETLINK, 0, &payload)
     }
 
     pub fn delete_link(&self, name: &str) -> Result<(), NetlinkError> {
@@ -637,12 +646,13 @@ pub fn attach_container_veth(
 ) -> Result<(), NetlinkError> {
     let route = NetlinkRoute::open()?;
     route.ensure_bridge(bridge, gateway, prefix)?;
-    route.create_veth(host_ifname, peer_ifname)?;
+    let temporary_peer = format!("op{:x}", pid);
+    route.create_veth(host_ifname, &temporary_peer)?;
     let setup = (|| {
         route.set_master(host_ifname, bridge)?;
         route.set_link_up(host_ifname)?;
-        route.move_link_to_pid(peer_ifname, pid)?;
-        configure_interface_in_namespace(pid, peer_ifname, address, prefix, gateway)?;
+        route.move_link_to_pid(&temporary_peer, pid)?;
+        configure_interface_in_namespace(pid, &temporary_peer, peer_ifname, address, prefix, gateway)?;
         Ok::<(), NetlinkError>(())
     })();
     if let Err(error) = setup {
@@ -656,7 +666,8 @@ pub fn attach_container_veth(
 /// setns is per-thread for network namespaces; other Tokio/runtime threads are unaffected.
 pub fn configure_interface_in_namespace(
     pid: u32,
-    interface: &str,
+    temporary_interface: &str,
+    final_interface: &str,
     address: Ipv4Addr,
     prefix: u8,
     gateway: Ipv4Addr,
@@ -670,16 +681,18 @@ pub fn configure_interface_in_namespace(
     }
     // SAFETY: the descriptor is valid and transferred to OwnedFd.
     let namespace = unsafe { OwnedFd::from_raw_fd(ns_fd) };
-    let interface = interface.to_owned();
+    let temporary_interface = temporary_interface.to_owned();
+    let final_interface = final_interface.to_owned();
     std::thread::spawn(move || {
         // SAFETY: setns changes only this dedicated thread's network namespace.
         if unsafe { libc::setns(namespace.as_raw_fd(), libc::CLONE_NEWNET) } == -1 {
             return Err(NetlinkError::Kernel(io::Error::last_os_error().raw_os_error().unwrap_or(libc::EPERM)));
         }
         let route = NetlinkRoute::open()?;
-        route.set_link_up(&interface)?;
-        route.add_ipv4(&interface, address, prefix)?;
-        route.add_default_route(&interface, gateway)?;
+        route.rename_link(&temporary_interface, &final_interface)?;
+        route.set_link_up(&final_interface)?;
+        route.add_ipv4(&final_interface, address, prefix)?;
+        route.add_default_route(&final_interface, gateway)?;
         Ok(())
     })
     .join()
