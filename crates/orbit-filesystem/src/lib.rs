@@ -50,6 +50,26 @@ pub fn mount_overlay(lower: &Path, upper: &Path, work: &Path, merged: &Path) -> 
     mount_call(None, merged, Some("overlay"), 0, Some(&options))
 }
 
+pub fn bind_mount(source: &Path, target: &Path, read_only: bool) -> io::Result<()> {
+    mount_call(
+        Some(source),
+        target,
+        None,
+        (libc::MS_BIND | libc::MS_REC) as libc::c_ulong,
+        None,
+    )?;
+    if read_only {
+        mount_call(
+            None,
+            target,
+            None,
+            (libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong,
+            None,
+        )?;
+    }
+    Ok(())
+}
+
 pub fn mount_proc(target: &Path) -> io::Result<()> {
     mount_call(Some(Path::new("proc")), target, Some("proc"), (libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong, None)
 }
