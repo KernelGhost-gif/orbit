@@ -1,0 +1,186 @@
+#![deny(warnings)]
+use std::io::{self, BufRead, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::str::FromStr;
+use std::thread;
+use std::time::Duration;
+
+fn parse_ipv4(value: &str) -> Result<Ipv4Addr, Box<dyn std::error::Error>> {
+    Ok(Ipv4Addr::from_str(value)?)
+}
+
+fn wait_for_go() -> io::Result<()> {
+    let mut line = String::new();
+    io::stdin().lock().read_line(&mut line)?;
+    if line.trim() == "GO" {
+        Ok(())
+    } else {
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "parent did not release namespace helper"))
+    }
+}
+
+fn run_server(address: Ipv4Addr) -> Result<(), Box<dyn std::error::Error>> {
+    let tcp_listener = TcpListener::bind((address, 9000))?;
+    let udp_socket = UdpSocket::bind((address, 9001))?;
+    udp_socket.set_read_timeout(Some(Duration::from_millis(250)))?;
+    thread::spawn(move || {
+        let mut buffer = [0_u8; 2048];
+        loop {
+            match udp_socket.recv_from(&mut buffer) {
+                Ok((length, peer)) => {
+                    let _ = udp_socket.send_to(&buffer[..length], peer);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock || error.kind() == io::ErrorKind::TimedOut => {}
+                Err(_) => return,
+            }
+        }
+    });
+
+    for incoming in tcp_listener.incoming() {
+        let mut stream = incoming?;
+        let mut buffer = [0_u8; 2048];
+        loop {
+            let length = stream.read(&mut buffer)?;
+            if length == 0 {
+                break;
+            }
+            let stop = &buffer[..length] == b"ORBIT_STOP";
+            stream.write_all(&buffer[..length])?;
+            if stop {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_dns_query(name: &str, id: u16) -> Vec<u8> {
+    let mut request = Vec::with_capacity(128);
+    request.extend_from_slice(&id.to_be_bytes());
+    request.extend_from_slice(&0x0100_u16.to_be_bytes());
+    request.extend_from_slice(&1_u16.to_be_bytes());
+    request.extend_from_slice(&0_u16.to_be_bytes());
+    request.extend_from_slice(&0_u16.to_be_bytes());
+    request.extend_from_slice(&0_u16.to_be_bytes());
+    for label in name.split('.') {
+        request.push(label.len() as u8);
+        request.extend_from_slice(label.as_bytes());
+    }
+    request.push(0);
+    request.extend_from_slice(&1_u16.to_be_bytes());
+    request.extend_from_slice(&1_u16.to_be_bytes());
+    request
+}
+
+fn dns_answer_ipv4(response: &[u8], id: u16) -> Result<Ipv4Addr, Box<dyn std::error::Error>> {
+    if response.len() < 12 || u16::from_be_bytes([response[0], response[1]]) != id {
+        return Err("DNS transaction ID mismatch".into());
+    }
+    let answers = u16::from_be_bytes([response[6], response[7]]);
+    if answers == 0 || u16::from_be_bytes([response[2], response[3]]) & 0x000f != 0 {
+        return Err("DNS service record was not resolved".into());
+    }
+    let mut offset = 12;
+    loop {
+        let label_len = *response.get(offset).ok_or("short DNS question")? as usize;
+        offset += 1;
+        if label_len == 0 {
+            break;
+        }
+        offset = offset.checked_add(label_len).ok_or("DNS offset overflow")?;
+        if offset > response.len() {
+            return Err("short DNS question label".into());
+        }
+    }
+    offset += 4;
+    if response.get(offset).is_some_and(|byte| byte & 0xc0 == 0xc0) {
+        offset += 2;
+    } else {
+        return Err("DNS answer owner name is not compressed".into());
+    }
+    offset += 8;
+    let data_len = u16::from_be_bytes([
+        *response.get(offset).ok_or("short DNS answer length")?,
+        *response.get(offset + 1).ok_or("short DNS answer length")?,
+    ]) as usize;
+    offset += 2;
+    if data_len != 4 || offset + 4 > response.len() {
+        return Err("DNS answer is not an IPv4 A record".into());
+    }
+    Ok(Ipv4Addr::new(response[offset], response[offset + 1], response[offset + 2], response[offset + 3]))
+}
+
+fn query_dns_udp(gateway: Ipv4Addr) -> Result<Ipv4Addr, Box<dyn std::error::Error>> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    socket.set_read_timeout(Some(Duration::from_secs(4)))?;
+    let request = build_dns_query("api.orbit.internal", 0x4321);
+    socket.send_to(&request, (gateway, 1053))?;
+    let mut response = [0_u8; 4096];
+    let (length, _) = socket.recv_from(&mut response)?;
+    dns_answer_ipv4(&response[..length], 0x4321)
+}
+
+fn query_dns_tcp(gateway: Ipv4Addr) -> Result<Ipv4Addr, Box<dyn std::error::Error>> {
+    let mut stream = TcpStream::connect((gateway, 1053))?;
+    stream.set_read_timeout(Some(Duration::from_secs(4)))?;
+    let request = build_dns_query("api.orbit.internal", 0x5678);
+    stream.write_all(&(request.len() as u16).to_be_bytes())?;
+    stream.write_all(&request)?;
+    let mut size = [0_u8; 2];
+    stream.read_exact(&mut size)?;
+    let length = usize::from(u16::from_be_bytes(size));
+    let mut response = vec![0_u8; length];
+    stream.read_exact(&mut response)?;
+    dns_answer_ipv4(&response, 0x5678)
+}
+
+fn run_client(address: Ipv4Addr, gateway: Ipv4Addr) -> Result<(), Box<dyn std::error::Error>> {
+    let udp_dns_ip = query_dns_udp(gateway)?;
+    let tcp_dns_ip = query_dns_tcp(gateway)?;
+    if udp_dns_ip != address || tcp_dns_ip != address {
+        return Err(format!("DNS mismatch: UDP={udp_dns_ip}, TCP={tcp_dns_ip}, expected={address}").into());
+    }
+
+    let mut tcp = TcpStream::connect((udp_dns_ip, 9000))?;
+    tcp.set_read_timeout(Some(Duration::from_secs(4)))?;
+    tcp.write_all(b"namespace-tcp-probe")?;
+    let mut tcp_reply = [0_u8; 19];
+    tcp.read_exact(&mut tcp_reply)?;
+    if &tcp_reply != b"namespace-tcp-probe" {
+        return Err("cross-namespace TCP echo mismatch".into());
+    }
+
+    let udp = UdpSocket::bind((Ipv4Addr::new(10, 88, 0, 3), 0))?;
+    udp.set_read_timeout(Some(Duration::from_secs(4)))?;
+    udp.send_to(b"namespace-udp-probe", (udp_dns_ip, 9001))?;
+    let mut udp_reply = [0_u8; 19];
+    let (length, _) = udp.recv_from(&mut udp_reply)?;
+    if &udp_reply[..length] != b"namespace-udp-probe" {
+        return Err("cross-namespace UDP echo mismatch".into());
+    }
+    println!("CLIENT_NETWORK_GATE_OK");
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut arguments = std::env::args().skip(1);
+    let role = arguments.next().ok_or("helper role missing")?;
+    let address = parse_ipv4(&arguments.next().ok_or("container address missing")?)?;
+    let gateway = parse_ipv4(&arguments.next().ok_or("gateway address missing")?)?;
+
+    // This helper is a fresh, single-threaded executable. It does not fork a
+    // post-fork Rust child from a multi-threaded Tokio process.
+    // SAFETY: unshare changes only this new helper process's network namespace.
+    if unsafe { libc::unshare(libc::CLONE_NEWNET) } == -1 {
+        return Err(io::Error::last_os_error().into());
+    }
+    println!("READY");
+    io::stdout().flush()?;
+    wait_for_go()?;
+
+    match role.as_str() {
+        "server" => run_server(address),
+        "client" => run_client(address, gateway),
+        _ => Err(format!("unknown helper role: {role}").into()),
+    }
+}
