@@ -50,14 +50,16 @@ test "$(cat /proc/sys/kernel/hostname)" = "orbit-uts-probe" || exit 33
 # procfs does not permit creating arbitrary files, even at its top-level mount.
 touch /proc/orbit-write-probe 2>/dev/null && exit 34
 
-# Exceed the task limit; pids.events.max must record rejected task creation.
+# Ask xargs to launch more children than the pids controller permits. xargs
+# handles EAGAIN while waiting for children, so this probe does not kill the shell.
 i=0
 while [ "$i" -lt 64 ]; do
-    sleep 1 >/dev/null 2>&1 &
+    printf '%s\n' "$i"
     i=$((i + 1))
-done
-wait 2>/dev/null
-PIDS_MAX_EVENTS="$(awk '$1 == "max" { print $2 }' "$CGROUP_DIR/pids.events")"
+done | busybox xargs -n1 -P64 sleep 1 >/dev/null 2>&1
+PIDS_STATUS=$?
+PIDS_MAX_EVENTS="$(awk '$1 == "max" { print $2 }' "$CGROUP_DIR/pids.events")" 
+test "$PIDS_STATUS" -ne 0 || test -n "$PIDS_MAX_EVENTS" || exit 35
 test -n "$PIDS_MAX_EVENTS" && test "$PIDS_MAX_EVENTS" -gt 0 || exit 35
 
 # Allocate substantially more anonymous memory than memory.max and verify cgroup OOM accounting.
