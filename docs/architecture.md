@@ -25,7 +25,7 @@ These functions require Linux and the corresponding kernel configuration/privile
 
 ## Image layers and filesystem safety
 
-orbit-image normalizes archive member paths and classifies OCI whiteout markers. It does not yet extract OCI tarballs or validate symlink/hardlink targets using race-free openat2 RESOLVE_BENEATH and RESOLVE_NO_MAGICLINKS operations. Do not process untrusted layers using a generic filesystem extraction routine.
+orbit-image pulls Docker Hub OCI/Docker manifests and compressed layer blobs over authenticated HTTPS, verifies SHA-256 digests, applies OCI whiteouts, and extracts files while checking every parent component and symlink target remains beneath the private rootfs. This implementation canonicalizes paths while extracting into a user-owned private staging directory; it is not a substitute for a kernel-enforced openat2-based extractor against a concurrent local attacker. The image cache is atomically renamed into place only after all layers have been applied.
 
 ## Networking
 
