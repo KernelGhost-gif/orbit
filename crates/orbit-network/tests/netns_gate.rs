@@ -1,11 +1,11 @@
 #![deny(warnings)]
 use orbit_network::{attach_container_veth, forward_tcp, forward_udp, NetlinkRoute, ServiceDns};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket as TokioUdpSocket};
+use tokio::net::UdpSocket as TokioUdpSocket;
 
 struct NamespaceHelper {
     child: Child,
