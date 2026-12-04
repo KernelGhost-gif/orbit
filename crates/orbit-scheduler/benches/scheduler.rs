@@ -8,9 +8,9 @@ fn main() {
     let nodes: Vec<NodeCapacity> = (0..64).map(|index| NodeCapacity {
         id: format!("node-{index:02}"),
         capacity: ResourceVector { cpu_millis: 16_000, memory_bytes: 64 * 1024 * 1024 * 1024, disk_bytes: 500 * 1024 * 1024 * 1024 },
-        used: ResourceVector { cpu_millis: index * 100, memory_bytes: u64::from(index) * 1024 * 1024 * 128, disk_bytes: u64::from(index) * 1024 * 1024 * 512 },
+        used: ResourceVector { cpu_millis: index * 100, memory_bytes: index * 1024 * 1024 * 128, disk_bytes: index * 1024 * 1024 * 512 },
         cpu_utilization_millis: index * 100,
-        latency_micros: u64::from(index) * 75,
+        latency_micros: index * 75,
         healthy: true,
         priority: 0,
         anti_affinity_keys: HashSet::new(),
