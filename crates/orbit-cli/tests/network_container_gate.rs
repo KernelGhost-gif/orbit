@@ -75,8 +75,9 @@ fn two_alpine_containers_resolve_service_dns_and_receive_host_forwarded_tcp_udp(
     let executable = env!("CARGO_BIN_EXE_orbit");
     let rootfs = orbit_image::pull_image("alpine:latest", &home).expect("pull Alpine rootfs");
     let helper_source = std::env::var_os("ORBIT_NETNS_HELPER_BINARY")
+        .or_else(|| std::env::var_os("CARGO_BIN_EXE_orbit-netns-helper"))
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_orbit-netns-helper")));
+        .expect("set ORBIT_NETNS_HELPER_BINARY or build orbit-netns-helper as an integration-test binary");
     let helper_target = rootfs.join("tmp/orbit-net-helper");
     fs::copy(&helper_source, &helper_target).expect("install static network service in Alpine rootfs");
     fs::set_permissions(&helper_target, fs::Permissions::from_mode(0o755))
