@@ -33,7 +33,7 @@ jobs:
         if: matrix.arch == 'x86_64-musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Format Rust sources in the runner
-        run: cargo fmt --all
+        run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Unit and integration tests
@@ -79,4 +79,4 @@ jobs:
           ORBIT_PRIVILEGED_TESTS: "1"
           ORBIT_HOME: /tmp/orbit-ci-home
           ORBIT_CGROUP_ROOT: /sys/fs/cgroup
-        run: sudo --preserve-env=ORBIT_PRIVILEGED_TESTS,ORBIT_HOME,ORBIT_CGROUP_ROOT cargo test -p orbit-cli --test container_gate -- --nocapture
+        run: sudo --preserve-env=PATH,CARGO_HOME,RUSTUP_HOME,ORBIT_PRIVILEGED_TESTS,ORBIT_HOME,ORBIT_CGROUP_ROOT cargo test -p orbit-cli --test container_gate -- --nocapture
