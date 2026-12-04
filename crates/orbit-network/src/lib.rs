@@ -539,15 +539,20 @@ impl ServiceDns {
         if request.len() < 12 || request[4..6] != [0, 1] {
             return None;
         }
+        let registered_address = self.resolve(&name);
         let address = if record_type == 1 {
-            self.resolve(&name)
+            registered_address
         } else {
             None
         };
         let mut response = Vec::with_capacity(question_end + 32);
         response.extend_from_slice(&request[0..2]);
         let request_flags = u16::from_be_bytes([request[2], request[3]]);
-        let response_flags = 0x8000 | 0x0080 | (request_flags & 0x0100) | if address.is_some() { 0 } else { 3 };
+        // A known service queried for an unsupported RR type (for example AAAA)
+        // must receive NOERROR/NODATA rather than NXDOMAIN; libc/musl resolvers
+        // otherwise discard the name before retrying its A query.
+        let response_code = if registered_address.is_some() { 0 } else { 3 };
+        let response_flags = 0x8000 | 0x0080 | (request_flags & 0x0100) | response_code;
         response.extend_from_slice(&response_flags.to_be_bytes());
         response.extend_from_slice(&1_u16.to_be_bytes());
         response.extend_from_slice(&(u16::from(address.is_some())).to_be_bytes());
@@ -759,5 +764,16 @@ mod tests {
     fn dns_rejects_invalid_service_names() {
         let dns = ServiceDns::default();
         assert!(dns.register("../etc/passwd", Ipv4Addr::LOCALHOST).is_err());
+    }
+
+    #[test]
+    fn dns_returns_noerror_nodata_for_registered_aaaa_question() {
+        let dns = ServiceDns::default();
+        dns.register("api", Ipv4Addr::new(10, 88, 0, 2)).expect("register");
+        let response = dns.handle_dns_query(&dns_question("api.orbit.internal", 28)).expect("AAAA response");
+        let flags = u16::from_be_bytes([response[2], response[3]]);
+        let answers = u16::from_be_bytes([response[6], response[7]]);
+        assert_eq!(flags & 0x000f, 0, "registered service AAAA query must not be NXDOMAIN");
+        assert_eq!(answers, 0, "no AAAA RR should be fabricated");
     }
 }
