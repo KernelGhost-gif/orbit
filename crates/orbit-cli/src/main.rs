@@ -2,9 +2,10 @@
 use clap::{Parser, Subcommand};
 use orbit_consensus::Wal;
 use orbit_core::{Identifier, ResourceVector};
-use orbit_runtime::{run_container, run_init, RuntimeLimits};
+use orbit_runtime::{run_container_with_network, run_init_with_network, RuntimeLimits, RuntimeNetworkConfig};
 use std::ffi::OsString;
 use std::io;
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -30,6 +31,15 @@ enum Command {
         memory_swap: String,
         #[arg(long, default_value_t = 128)]
         pids: u64,
+        /// Attach the container to orbit's Linux bridge with this IPv4 address.
+        #[arg(long)]
+        network_ip: Option<Ipv4Addr>,
+        #[arg(long, default_value = "orbit0")]
+        network_bridge: String,
+        #[arg(long, default_value = "10.88.0.1")]
+        network_gateway: Ipv4Addr,
+        #[arg(long, default_value_t = 24)]
+        network_prefix: u8,
         /// Command and arguments to execute after the container rootfs is ready.
         #[arg(last = true, required = true, allow_hyphen_values = true)]
         command: Vec<OsString>,
@@ -63,6 +73,18 @@ enum Command {
         memory_swap_max: u64,
         #[arg(long)]
         pids_max: u64,
+        #[arg(long)]
+        network_bridge: Option<String>,
+        #[arg(long)]
+        network_host_ifname: Option<String>,
+        #[arg(long)]
+        network_peer_ifname: Option<String>,
+        #[arg(long)]
+        network_address: Option<Ipv4Addr>,
+        #[arg(long)]
+        network_prefix: Option<u8>,
+        #[arg(long)]
+        network_gateway: Option<Ipv4Addr>,
         #[arg(last = true, required = true, allow_hyphen_values = true)]
         command: Vec<OsString>,
     },
@@ -150,9 +172,10 @@ fn helper_main(
     rootfs: PathBuf,
     state_dir: PathBuf,
     limits: RuntimeLimits,
+    network: Option<RuntimeNetworkConfig>,
     command: Vec<OsString>,
 ) -> ! {
-    match run_init(&rootfs, &state_dir, limits, &command) {
+    match run_init_with_network(&rootfs, &state_dir, limits, network, &command) {
         Ok(code) => std::process::exit(code),
         Err(error) => {
             eprintln!("orbit-init: {error}");
@@ -168,7 +191,10 @@ fn status_code(status: ExitStatus) -> i32 {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     match Cli::parse().command {
-        Command::Run { image, cpu, memory, memory_swap, pids, command } => {
+        Command::Run {
+            image, cpu, memory, memory_swap, pids, network_ip, network_bridge,
+            network_gateway, network_prefix, command,
+        } => {
             let limits = RuntimeLimits {
                 cpu_millis: parse_cpu_millis(&cpu)?,
                 memory_bytes: parse_bytes(&memory)?,
@@ -181,18 +207,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
             let state_dir = home.join("containers").join(format!("run-{}-{nonce:x}", std::process::id()));
             std::fs::create_dir_all(&state_dir)?;
-            let status = run_container(&rootfs, &state_dir, limits, &command)?;
+            let network = network_ip.map(|address| RuntimeNetworkConfig {
+                bridge: network_bridge,
+                host_ifname: format!("oh{:x}", nonce % 0xffff_ffff),
+                peer_ifname: "eth0".to_owned(),
+                address,
+                prefix: network_prefix,
+                gateway: network_gateway,
+            });
+            let status = run_container_with_network(&rootfs, &state_dir, limits, network, &command)?;
             let code = status_code(status);
             let _ = std::fs::remove_dir_all(&state_dir);
             if code != 0 {
                 std::process::exit(code);
             }
         }
-        Command::Init { rootfs, state_dir, cpu_millis, memory_bytes, memory_swap_max, pids_max, command } => {
+        Command::Init {
+            rootfs, state_dir, cpu_millis, memory_bytes, memory_swap_max, pids_max,
+            network_bridge, network_host_ifname, network_peer_ifname, network_address,
+            network_prefix, network_gateway, command,
+        } => {
+            let network_fields = (
+                network_bridge,
+                network_host_ifname,
+                network_peer_ifname,
+                network_address,
+                network_prefix,
+                network_gateway,
+            );
+            let network = match network_fields {
+                (None, None, None, None, None, None) => None,
+                (Some(bridge), Some(host_ifname), Some(peer_ifname), Some(address), Some(prefix), Some(gateway)) => {
+                    Some(RuntimeNetworkConfig { bridge, host_ifname, peer_ifname, address, prefix, gateway })
+                }
+                _ => return Err("incomplete hidden network configuration".into()),
+            };
             helper_main(
                 rootfs,
                 state_dir,
                 RuntimeLimits { cpu_millis, memory_bytes, memory_swap_max, pids_max },
+                network,
                 command,
             );
         }

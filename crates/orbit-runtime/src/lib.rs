@@ -6,11 +6,13 @@ use orbit_filesystem::{
     pivot_root_and_detach,
 };
 use orbit_namespaces::{write_user_namespace_maps, REQUIRED_NAMESPACE_FLAGS};
+use orbit_network::{attach_container_veth, NetlinkRoute};
 use std::ffi::{c_void, CString, OsString};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::ffi::OsStrExt;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -49,6 +51,33 @@ impl RuntimeLimits {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct RuntimeNetworkConfig {
+    pub bridge: String,
+    pub host_ifname: String,
+    pub peer_ifname: String,
+    pub address: Ipv4Addr,
+    pub prefix: u8,
+    pub gateway: Ipv4Addr,
+}
+
+impl RuntimeNetworkConfig {
+    pub fn validate(&self) -> io::Result<()> {
+        for name in [&self.bridge, &self.host_ifname, &self.peer_ifname] {
+            if name.is_empty() || name.len() >= 16 || name.as_bytes().contains(&0) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "Linux interface names must be 1..15 non-NUL bytes"));
+            }
+        }
+        if self.prefix > 30 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "container network prefix must be at most /30"));
+        }
+        if self.address == self.gateway {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "container address cannot equal bridge gateway"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 struct ChildConfig {
     rootfs: PathBuf,
@@ -58,6 +87,7 @@ struct ChildConfig {
     pipe_write: libc::c_int,
     ready_read: libc::c_int,
     ready_write: libc::c_int,
+    dns_server: Option<Ipv4Addr>,
 }
 
 #[derive(Debug)]
@@ -253,6 +283,28 @@ fn child_mount_setup(config: &ChildConfig) -> io::Result<()> {
     }
     mount_proc(&merged.join("proc"))?;
     mount_sys_read_only(&merged.join("sys"))?;
+
+    if let Some(dns_server) = config.dns_server {
+        let etc = ensure_mount_directory(&merged, Path::new("etc"))?;
+        let resolver = etc.join("resolv.conf");
+        match fs::symlink_metadata(&resolver) {
+            Ok(metadata) if metadata.file_type().is_symlink() => fs::remove_file(&resolver)?,
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidInput, "container /etc/resolv.conf is not a regular file")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o644)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(&resolver)?;
+        writeln!(file, "nameserver {dns_server}")?;
+        writeln!(file, "options ndots:1 timeout:2 attempts:2")?;
+        file.sync_data()?;
+    }
 
     for device in ["null", "zero", "random", "urandom", "tty"] {
         let source = Path::new("/dev").join(device);
@@ -591,7 +643,13 @@ fn waitpid_blocking(pid: libc::pid_t) -> io::Result<()> {
     }
 }
 
-fn init_process(rootfs: &Path, state_dir: &Path, limits: RuntimeLimits, command: &[OsString]) -> io::Result<ContainerResult> {
+fn init_process(
+    rootfs: &Path,
+    state_dir: &Path,
+    limits: RuntimeLimits,
+    network: Option<RuntimeNetworkConfig>,
+    command: &[OsString],
+) -> io::Result<ContainerResult> {
     limits.validate()?;
     // This binary was re-execed by std::process::Command; it has no inherited Tokio workers.
     set_parent_death_signal(libc::SIGTERM)?;
@@ -622,6 +680,7 @@ fn init_process(rootfs: &Path, state_dir: &Path, limits: RuntimeLimits, command:
         pipe_write: parent_to_child[1],
         ready_read: child_to_parent[0],
         ready_write: child_to_parent[1],
+        dns_server: network.as_ref().map(|network| network.gateway),
     });
     let mut stack = vec![0_u8; STACK_SIZE];
     let stack_top = unsafe { stack.as_mut_ptr().add(stack.len()) } as usize & !15_usize;
@@ -684,6 +743,24 @@ fn init_process(rootfs: &Path, state_dir: &Path, limits: RuntimeLimits, command:
             let _ = cgroup.remove();
             return Err(error);
         }
+        if let Some(network) = network.as_ref() {
+            if let Err(error) = network.validate() {
+                let _ = cgroup.remove();
+                return Err(error);
+            }
+            if let Err(error) = attach_container_veth(
+                &network.bridge,
+                &network.host_ifname,
+                &network.peer_ifname,
+                child_pid as u32,
+                network.address,
+                network.prefix,
+                network.gateway,
+            ) {
+                let _ = cgroup.remove();
+                return Err(io::Error::other(error));
+            }
+        }
         if let Err(error) = write_pipe(parent_to_child[1], HANDSHAKE_GO) {
             let _ = cgroup.remove();
             return Err(error);
@@ -704,6 +781,11 @@ fn init_process(rootfs: &Path, state_dir: &Path, limits: RuntimeLimits, command:
                 libc::kill(child_pid, libc::SIGKILL);
             }
             let _ = waitpid_blocking(child_pid);
+            if let Some(network) = network.as_ref() {
+                if let Ok(route) = NetlinkRoute::open() {
+                    let _ = route.delete_link(&network.host_ifname);
+                }
+            }
             FORWARD_TARGET.store(0, Ordering::Release);
             return Err(error);
         }
@@ -711,6 +793,10 @@ fn init_process(rootfs: &Path, state_dir: &Path, limits: RuntimeLimits, command:
 
     let status_code = wait_for_container(child_pid)?;
     FORWARD_TARGET.store(0, Ordering::Release);
+    if let Some(network) = network.as_ref() {
+        let route = NetlinkRoute::open().map_err(io::Error::other)?;
+        route.delete_link(&network.host_ifname).map_err(io::Error::other)?;
+    }
     drop(stack);
     let cgroup_path = cgroup.path().to_path_buf();
     let kill_path = cgroup.path().join("cgroup.kill");
@@ -724,7 +810,17 @@ fn init_process(rootfs: &Path, state_dir: &Path, limits: RuntimeLimits, command:
 
 /// Entry point for the hidden __orbit-init CLI command.
 pub fn run_init(rootfs: &Path, state_dir: &Path, limits: RuntimeLimits, command: &[OsString]) -> io::Result<i32> {
-    init_process(rootfs, state_dir, limits, command).map(|result| result.status_code)
+    run_init_with_network(rootfs, state_dir, limits, None, command)
+}
+
+pub fn run_init_with_network(
+    rootfs: &Path,
+    state_dir: &Path,
+    limits: RuntimeLimits,
+    network: Option<RuntimeNetworkConfig>,
+    command: &[OsString],
+) -> io::Result<i32> {
+    init_process(rootfs, state_dir, limits, network, command).map(|result| result.status_code)
 }
 
 /// Safely starts the re-exec helper from an arbitrary (including Tokio multi-threaded) caller.
@@ -734,19 +830,43 @@ pub fn run_container(
     limits: RuntimeLimits,
     command: &[OsString],
 ) -> io::Result<ExitStatus> {
+    run_container_with_network(rootfs, state_dir, limits, None, command)
+}
+
+pub fn run_container_with_network(
+    rootfs: &Path,
+    state_dir: &Path,
+    limits: RuntimeLimits,
+    network: Option<RuntimeNetworkConfig>,
+    command: &[OsString],
+) -> io::Result<ExitStatus> {
     limits.validate()?;
     if command.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "workload command cannot be empty"));
     }
+    if let Some(network) = network.as_ref() {
+        network.validate()?;
+    }
     let executable = std::env::current_exe()?;
-    let mut child: Child = Command::new(executable)
+    let mut command_line = Command::new(executable);
+    command_line
         .arg("__orbit-init")
         .arg("--rootfs").arg(rootfs)
         .arg("--state-dir").arg(state_dir)
         .arg("--cpu-millis").arg(limits.cpu_millis.to_string())
         .arg("--memory-bytes").arg(limits.memory_bytes.to_string())
         .arg("--memory-swap-max").arg(limits.memory_swap_max.to_string())
-        .arg("--pids-max").arg(limits.pids_max.to_string())
+        .arg("--pids-max").arg(limits.pids_max.to_string());
+    if let Some(network) = network {
+        command_line
+            .arg("--network-bridge").arg(network.bridge)
+            .arg("--network-host-ifname").arg(network.host_ifname)
+            .arg("--network-peer-ifname").arg(network.peer_ifname)
+            .arg("--network-address").arg(network.address.to_string())
+            .arg("--network-prefix").arg(network.prefix.to_string())
+            .arg("--network-gateway").arg(network.gateway.to_string());
+    }
+    let mut child: Child = command_line
         .arg("--")
         .args(command)
         .stdin(Stdio::inherit())
