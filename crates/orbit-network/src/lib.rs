@@ -279,6 +279,25 @@ impl NetlinkRoute {
         Self::ifindex(name)
     }
 
+    pub fn ensure_bridge(
+        &self,
+        name: &str,
+        gateway: Ipv4Addr,
+        prefix: u8,
+    ) -> Result<u32, NetlinkError> {
+        let index = match self.create_bridge(name) {
+            Ok(index) => index,
+            Err(NetlinkError::Kernel(libc::EEXIST)) => Self::ifindex(name)?,
+            Err(error) => return Err(error),
+        };
+        self.set_link_up(name)?;
+        match self.add_ipv4(name, gateway, prefix) {
+            Ok(()) | Err(NetlinkError::Kernel(libc::EEXIST)) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(index)
+    }
+
     pub fn create_veth(&self, host_name: &str, peer_name: &str) -> Result<(u32, u32), NetlinkError> {
         let peer_c = CString::new(peer_name).map_err(|_| NetlinkError::InvalidInterfaceName)?;
         let mut peer = vec![0_u8; 16];
@@ -620,13 +639,19 @@ pub fn attach_container_veth(
     gateway: Ipv4Addr,
 ) -> Result<(), NetlinkError> {
     let route = NetlinkRoute::open()?;
-    route.set_link_up(bridge)?;
-    let (host_index, _) = route.create_veth(host_ifname, peer_ifname)?;
-    route.set_master(host_ifname, bridge)?;
-    route.set_link_up(host_ifname)?;
-    route.move_link_to_pid(peer_ifname, pid)?;
-    configure_interface_in_namespace(pid, peer_ifname, address, prefix, gateway)?;
-    let _ = host_index;
+    route.ensure_bridge(bridge, gateway, prefix)?;
+    route.create_veth(host_ifname, peer_ifname)?;
+    let setup = (|| {
+        route.set_master(host_ifname, bridge)?;
+        route.set_link_up(host_ifname)?;
+        route.move_link_to_pid(peer_ifname, pid)?;
+        configure_interface_in_namespace(pid, peer_ifname, address, prefix, gateway)?;
+        Ok::<(), NetlinkError>(())
+    })();
+    if let Err(error) = setup {
+        let _ = route.delete_link(host_ifname);
+        return Err(error);
+    }
     Ok(())
 }
 
