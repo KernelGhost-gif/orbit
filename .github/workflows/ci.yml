@@ -106,10 +106,17 @@ jobs:
           CARGO_BIN="$(command -v cargo)"
           RUSTC_BIN="$(rustup which rustc)"
           sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" "RUSTC=$RUSTC_BIN" "ORBIT_PRIVILEGED_TESTS=1" "$CARGO_BIN" test -p orbit-network --test netns_gate -- --nocapture
+      - name: Build static Alpine network helper
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          CC=musl-gcc cargo build -p orbit-network --bin orbit-netns-helper --release --target x86_64-unknown-linux-musl
       - name: Run two real Alpine container networking gate
         env:
           ORBIT_PRIVILEGED_TESTS: "1"
         run: |
           CARGO_BIN="$(command -v cargo)"
           RUSTC_BIN="$(rustup which rustc)"
-          sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" "RUSTC=$RUSTC_BIN" "ORBIT_PRIVILEGED_TESTS=1" "ORBIT_CGROUP_ROOT=/sys/fs/cgroup" "$CARGO_BIN" test -p orbit-cli --test network_container_gate -- --nocapture
+          HELPER_BIN="$GITHUB_WORKSPACE/target/x86_64-unknown-linux-musl/release/orbit-netns-helper"
+          sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" "RUSTC=$RUSTC_BIN" "ORBIT_PRIVILEGED_TESTS=1" "ORBIT_CGROUP_ROOT=/sys/fs/cgroup" "ORBIT_NETNS_HELPER_BINARY=$HELPER_BIN" "$CARGO_BIN" test -p orbit-cli --test network_container_gate -- --nocapture
