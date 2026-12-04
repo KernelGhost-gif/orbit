@@ -28,7 +28,9 @@ pub fn choose_node(workload: &Workload, nodes: &[NodeCapacity], strategy: Strate
         node.used.saturating_add(resources).fits_within(node.capacity)
             && workload.anti_affinity_key.as_ref().is_none_or(|key| !node.anti_affinity_keys.contains(key))
     }).map(|node| {
-        let cpu_after = node.used.cpu_millis.saturating_add(resources.cpu_millis) as f64 / node.capacity.cpu_millis.max(1) as f64;
+        let requested_cpu = node.used.cpu_millis.saturating_add(resources.cpu_millis) as f64 / node.capacity.cpu_millis.max(1) as f64;
+        let observed_cpu = node.cpu_utilization_millis as f64 / node.capacity.cpu_millis.max(1) as f64;
+        let cpu_after = requested_cpu.max(observed_cpu).min(1.0);
         let memory_after = node.used.memory_bytes.saturating_add(resources.memory_bytes) as f64 / node.capacity.memory_bytes.max(1) as f64;
         let disk_after = node.used.disk_bytes.saturating_add(resources.disk_bytes) as f64 / node.capacity.disk_bytes.max(1) as f64;
         let pressure = (cpu_after + memory_after + disk_after) / 3.0;
