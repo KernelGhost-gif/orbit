@@ -175,11 +175,24 @@ fn two_alpine_containers_resolve_service_dns_and_receive_host_forwarded_tcp_udp(
             .await
             .expect("connect to host TCP forwarder");
         tcp.write_all(b"host-container-tcp").await.expect("write TCP probe");
-        let mut response = vec![0_u8; 512];
-        let length = tcp.read(&mut response).await.expect("read HTTP response");
+        let mut response = Vec::with_capacity(512);
+        let mut chunk = [0_u8; 256];
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let length = tcp.read(&mut chunk).await.expect("read HTTP response");
+                if length == 0 {
+                    break;
+                }
+                response.extend_from_slice(&chunk[..length]);
+                if response.windows(b"ORBIT-NETWORK-OK".len()).any(|window| window == b"ORBIT-NETWORK-OK") {
+                    break;
+                }
+            }
+        }).await.expect("host TCP response body timed out");
         assert!(
-            String::from_utf8_lossy(&response[..length]).contains("ORBIT-NETWORK-OK"),
-            "host TCP forward did not reach the container HTTP server"
+            String::from_utf8_lossy(&response).contains("ORBIT-NETWORK-OK"),
+            "host TCP forward did not reach the container HTTP server; received: {}",
+            String::from_utf8_lossy(&response)
         );
 
         let udp = TokioUdpSocket::bind(("127.0.0.1", 0)).await.expect("bind host UDP client");
