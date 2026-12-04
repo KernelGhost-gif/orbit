@@ -718,7 +718,6 @@ pub fn run_container(
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "workload command cannot be empty"));
     }
     let executable = std::env::current_exe()?;
-    install_forwarders(forward_signal)?;
     let mut child: Child = Command::new(executable)
         .arg("__orbit-init")
         .arg("--rootfs").arg(rootfs)
@@ -733,10 +732,9 @@ pub fn run_container(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .spawn()?;
-    FORWARD_TARGET.store(child.id() as libc::c_int, Ordering::Release);
-    let status = child.wait();
-    FORWARD_TARGET.store(0, Ordering::Release);
-    status
+    // The helper installs its own signal forwarder and PR_SET_PDEATHSIG. Keeping
+    // forwarding inside that one-process helper avoids cross-container global-PID races.
+    child.wait()
 }
 
 fn close_inherited_fds() -> io::Result<()> {
