@@ -45,9 +45,16 @@ impl Wal {
         header.extend_from_slice(&index.to_le_bytes());
         header.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         header.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
-        self.file.write_all(&header)?;
-        self.file.write_all(payload)?;
-        self.file.sync_data()?;
+        let start = self.file.seek(SeekFrom::End(0))?;
+        let write_result = self.file.write_all(&header)
+            .and_then(|()| self.file.write_all(payload))
+            .and_then(|()| self.file.sync_data());
+        if let Err(error) = write_result {
+            self.file.set_len(start)?;
+            self.file.seek(SeekFrom::End(0))?;
+            let _ = self.file.sync_data();
+            return Err(WalError::Io(error));
+        }
         self.records.push(WalRecord { term, index, payload: payload.to_vec() });
         Ok(())
     }
@@ -75,7 +82,10 @@ impl Wal {
         let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
         let file_name = self.path.file_name()
             .ok_or_else(|| WalError::Io(io::Error::new(io::ErrorKind::InvalidInput, "WAL path has no filename")))?;
-        let temporary = parent.join(format!(".{}.rewrite.{}", file_name.to_string_lossy(), std::process::id()));
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let temporary = parent.join(format!(".{}.rewrite.{}.{nonce:x}", file_name.to_string_lossy(), std::process::id()));
         let mut replacement = OpenOptions::new().write(true).create_new(true).open(&temporary)?;
         let write_result = (|| {
             for record in &retained {
@@ -129,7 +139,11 @@ fn recover(file: &mut File) -> Result<Vec<WalRecord>, WalError> {
         let mut header = [0_u8; HEADER_LEN];
         let header_bytes = read_until_eof(file, &mut header)?;
         if header_bytes == 0 { break; }
-        if header_bytes != HEADER_LEN { file.set_len(offset)?; break; }
+        if header_bytes != HEADER_LEN {
+            file.set_len(offset)?;
+            file.sync_data()?;
+            break;
+        }
         if header[0..4] != MAGIC { return Err(WalError::Io(io::Error::new(io::ErrorKind::InvalidData, "invalid WAL magic"))); }
         let term = u64::from_le_bytes(header[4..12].try_into().map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?);
         let index = u64::from_le_bytes(header[12..20].try_into().map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?);
@@ -138,7 +152,11 @@ fn recover(file: &mut File) -> Result<Vec<WalRecord>, WalError> {
         if length > MAX_RECORD_BYTES { return Err(WalError::TooLarge); }
         let mut payload = vec![0_u8; length];
         let payload_bytes = read_until_eof(file, &mut payload)?;
-        if payload_bytes != length { file.set_len(offset)?; break; }
+        if payload_bytes != length {
+            file.set_len(offset)?;
+            file.sync_data()?;
+            break;
+        }
         if crc32fast::hash(&payload) != checksum { return Err(WalError::Checksum(offset)); }
         if let Some(last) = records.last() {
             if index <= last.index || term < last.term { return Err(WalError::Sequence); }
