@@ -217,13 +217,18 @@ fn run_seed(seed: u64) {
 
     // ReadIndex is not served until a same-term quorum heartbeat ACK arrives.
     let read = b.read_index(seed).expect("B begins linearizable ReadIndex");
-    assert_eq!(b.confirm_read_index("c", seed, read.term, true).expect("ReadIndex quorum"), Some(b.commit_index()));
+    let read_heartbeat = b.heartbeat_for("c").expect("ReadIndex heartbeat");
+    let read_response = c.handle_append_entries(&read_heartbeat, local_time(6_200, rng.skew()))
+        .expect("C confirms ReadIndex heartbeat");
+    assert_eq!(b.confirm_read_index("c", seed, read_response.term, read_response.success)
+        .expect("ReadIndex quorum"), Some(b.commit_index()));
 
     // Snapshot and compact. Leave a torn temporary snapshot/WAL replacement file as if
     // power loss interrupted a rewrite before its atomic rename; restart must use old files.
     let snapshot_index = b.last_applied();
     let snapshot_state = b.state_machine().to_vec();
     b.create_snapshot(snapshot_index, snapshot_state.clone()).expect("B snapshots committed state");
+    let chunks = b.snapshot_chunks(0, 7).expect("build InstallSnapshot chunks");
     let interrupted = directory.join("b").join(".raft.wal.rewrite.interrupted");
     fs::write(&interrupted, b"ORBW\x01\x02").expect("simulate torn temporary WAL rewrite");
     drop(b);
@@ -233,7 +238,6 @@ fn run_seed(seed: u64) {
     assert_eq!(b.state_machine(), snapshot_state.as_slice());
 
     // Reinstall a same-term snapshot in chunks and verify the follower keeps the exact state.
-    let chunks = b.snapshot_chunks(0, 7).expect("build InstallSnapshot chunks");
     for chunk in chunks {
         c.install_snapshot_chunk(&chunk, 7_100).expect("C installs snapshot chunk");
     }
