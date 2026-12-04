@@ -242,8 +242,10 @@ impl RaftEngine {
             .collect::<Vec<_>>();
         validate_log(snapshot.last_included_index, &log)?;
 
-        let (current_term, voted_for) = read_hard_state(&directory.join("hard-state.bin"))?
+        let (persisted_term, persisted_vote) = read_hard_state(&directory.join("hard-state.bin"))?
             .unwrap_or((snapshot.last_included_term, None));
+        let current_term = persisted_term.max(snapshot.last_included_term);
+        let voted_for = if current_term == persisted_term { persisted_vote } else { None };
         let mut random_state = config.random_seed;
         if random_state == 0 {
             random_state = 0x9e37_79b9_7f4a_7c15;
@@ -968,20 +970,20 @@ impl RaftEngine {
     }
 
     fn first_index_of_term(&self, term: u64) -> u64 {
+        if let Some(entry) = self.log.iter().find(|entry| entry.term == term) {
+            return entry.index;
+        }
         if self.snapshot.last_included_term == term {
             return self.snapshot.last_included_index;
         }
-        self.log
-            .iter()
-            .find(|entry| entry.term == term)
-            .map_or(self.last_log_index().saturating_add(1), |entry| entry.index)
+        self.last_log_index().saturating_add(1)
     }
 
     fn last_index_of_term(&self, term: u64) -> Option<u64> {
-        if self.last_log_term() == term {
-            return Some(self.last_log_index());
+        if let Some(entry) = self.log.iter().rev().find(|entry| entry.term == term) {
+            return Some(entry.index);
         }
-        self.log.iter().rev().find(|entry| entry.term == term).map(|entry| entry.index)
+        (self.snapshot.last_included_term == term).then_some(self.snapshot.last_included_index)
     }
 
     fn truncate_suffix(&mut self, from_index: u64) -> Result<(), RaftError> {
