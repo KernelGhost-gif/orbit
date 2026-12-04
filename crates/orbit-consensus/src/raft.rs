@@ -1181,8 +1181,12 @@ mod tests {
 
         let read = a.read_index(77).expect("read index");
         assert_eq!(read.commit_index, index);
-        assert_eq!(a.confirm_read_index("b", 77, read.term, true).expect("ack"), None);
-        assert_eq!(a.confirm_read_index("c", 77, read.term, true).expect("ack"), Some(index));
+        let heartbeat = a.heartbeat_for("b").expect("ReadIndex heartbeat");
+        let heartbeat_response = b.handle_append_entries(&heartbeat, 1200).expect("B confirms heartbeat");
+        assert_eq!(
+            a.confirm_read_index("b", 77, heartbeat_response.term, heartbeat_response.success).expect("quorum ACK"),
+            Some(index),
+        );
         assert!(a.read_index(78).is_ok());
         fs::remove_dir_all(root).expect("cleanup");
     }
