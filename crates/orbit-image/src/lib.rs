@@ -525,23 +525,45 @@ mod tests {
         assert_eq!(reference.tag, "latest");
     }
 
+    fn raw_tar_with_member(path: &[u8], payload: &[u8]) -> Vec<u8> {
+        assert!(!path.is_empty() && path.len() <= 100);
+        let mut header = [0_u8; 512];
+        header[..path.len()].copy_from_slice(path);
+        fn write_octal(field: &mut [u8], value: u64) {
+            let text = format!("{:0width$o}", value, width = field.len() - 1);
+            field[..text.len()].copy_from_slice(text.as_bytes());
+            field[field.len() - 1] = 0;
+        }
+        write_octal(&mut header[100..108], 0o644);
+        write_octal(&mut header[108..116], 0);
+        write_octal(&mut header[116..124], 0);
+        write_octal(&mut header[124..136], payload.len() as u64);
+        write_octal(&mut header[136..148], 0);
+        header[148..156].fill(b' ');
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let checksum: u64 = header.iter().map(|byte| u64::from(*byte)).sum();
+        let checksum_text = format!("{checksum:06o}\0 ");
+        header[148..156].copy_from_slice(checksum_text.as_bytes());
+
+        let mut bytes = Vec::with_capacity(512 + payload.len() + 1024);
+        bytes.extend_from_slice(&header);
+        bytes.extend_from_slice(payload);
+        let padding = (512 - payload.len() % 512) % 512;
+        bytes.resize(bytes.len() + padding, 0);
+        bytes.resize(bytes.len() + 1024, 0);
+        bytes
+    }
+
     #[test]
     fn rejects_archive_parent_traversal() {
         let root = temporary_root("traversal");
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).expect("root");
-        let mut bytes = Vec::new();
-        {
-            let mut builder = tar::Builder::new(&mut bytes);
-            let mut header = tar::Header::new_gnu();
-            header.set_entry_type(EntryType::Regular);
-            header.set_size(4);
-            header.set_mode(0o644);
-            header.set_cksum();
-            builder.append_data(&mut header, "../escape", &b"evil "[..]).expect("append");
-            builder.finish().expect("finish");
-        }
+        let bytes = raw_tar_with_member(b"../escape", b"evil");
         assert!(unpack_layer_bytes(&root, &bytes, false).is_err());
+        assert!(!root.parent().expect("parent").join("escape").exists());
         fs::remove_dir_all(root).expect("cleanup");
     }
 
