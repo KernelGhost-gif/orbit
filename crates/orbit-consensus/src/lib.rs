@@ -132,7 +132,7 @@ impl RaftNode {
     pub fn record_vote(&mut self, voter_id: &str, term: u64, granted: bool) -> bool {
         if self.role != Role::Candidate || term != self.term || !granted { return false; }
         if !self.votes.insert(voter_id.to_owned()) { return false; }
-        if self.votes.len() >= self.members / 2 + 1 {
+        if self.votes.len() > self.members / 2 {
             self.role = Role::Leader;
             return true;
         }
