@@ -6,7 +6,6 @@ version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
 rust-version = "1.85"
-authors = ["ORBIT contributors"]
 [workspace.dependencies]
 libc = "0.2.169"
 serde = { version = "1.0.217", features = ["derive"] }
