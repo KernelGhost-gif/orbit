@@ -79,4 +79,15 @@ jobs:
           ORBIT_PRIVILEGED_TESTS: "1"
           ORBIT_HOME: /tmp/orbit-ci-home
           ORBIT_CGROUP_ROOT: /sys/fs/cgroup
-        run: sudo --preserve-env=PATH,CARGO_HOME,RUSTUP_HOME,ORBIT_PRIVILEGED_TESTS,ORBIT_HOME,ORBIT_CGROUP_ROOT cargo test -p orbit-cli --test container_gate -- --nocapture
+        run: |
+          CARGO_BIN="$(command -v cargo)"
+          RUSTC_BIN="$(rustup which rustc)"
+          sudo env \
+            "PATH=$PATH" \
+            "CARGO_HOME=$CARGO_HOME" \
+            "RUSTUP_HOME=$RUSTUP_HOME" \
+            "RUSTC=$RUSTC_BIN" \
+            "ORBIT_PRIVILEGED_TESTS=$ORBIT_PRIVILEGED_TESTS" \
+            "ORBIT_HOME=$ORBIT_HOME" \
+            "ORBIT_CGROUP_ROOT=$ORBIT_CGROUP_ROOT" \
+            "$CARGO_BIN" test -p orbit-cli --test container_gate -- --nocapture
