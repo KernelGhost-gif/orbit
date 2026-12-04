@@ -1,6 +1,5 @@
 #![deny(warnings)]
 use orbit_network::{forward_tcp, forward_udp, ServiceDns};
-use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::process::{Child, Command, Stdio};
 use std::thread;
