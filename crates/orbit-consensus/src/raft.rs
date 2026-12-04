@@ -213,6 +213,7 @@ pub struct RaftEngine {
     read_contexts: HashMap<u64, ReadContext>,
     pending_snapshot: Option<SnapshotAssembly>,
     state_machine: Vec<u8>,
+    applied_entries: Vec<WalRecord>,
     random_state: u64,
     election_deadline_ms: u64,
     last_heartbeat_ms: Option<u64>,
@@ -269,6 +270,7 @@ impl RaftEngine {
             read_contexts: HashMap::new(),
             pending_snapshot: None,
             state_machine: snapshot.state,
+            applied_entries: Vec::new(),
             random_state,
             election_deadline_ms: now_ms,
             last_heartbeat_ms: None,
@@ -321,6 +323,11 @@ impl RaftEngine {
 
     pub fn state_machine(&self) -> &[u8] {
         &self.state_machine
+    }
+
+    /// Drain newly committed entries for the application state-machine worker.
+    pub fn drain_applied(&mut self) -> Vec<WalRecord> {
+        std::mem::take(&mut self.applied_entries)
     }
 
     fn majority(&self, count: usize) -> bool {
@@ -711,6 +718,7 @@ impl RaftEngine {
             // each command into domain transitions; the applied byte stream is snapshottable.
             self.state_machine.extend_from_slice(&entry.payload);
             self.last_applied = next;
+            self.applied_entries.push(entry.clone());
             applied.push(entry);
         }
         applied
@@ -931,6 +939,7 @@ impl RaftEngine {
         self.commit_index = self.snapshot.last_included_index;
         self.last_applied = self.snapshot.last_included_index;
         self.state_machine = self.snapshot.state.clone();
+        self.applied_entries.clear();
         Ok(InstallSnapshotResponse { term: self.current_term, accepted: true, next_offset })
     }
 
