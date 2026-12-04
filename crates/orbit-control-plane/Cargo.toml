@@ -8,3 +8,6 @@ rust-version.workspace = true
 orbit-core = { path = "../orbit-core" }
 orbit-scheduler = { path = "../orbit-scheduler" }
 thiserror.workspace = true
+
+[lints]
+workspace = true
