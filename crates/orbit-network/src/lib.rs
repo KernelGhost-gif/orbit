@@ -348,10 +348,20 @@ impl NetlinkRoute {
         self.transact(RTM_SETLINK, 0, &payload)
     }
 
+    /// Delete an interface if it still exists. A veth peer is automatically
+    /// removed when the network namespace owning its counterpart is destroyed,
+    /// so cleanup must treat ENODEV as an already-completed deletion.
     pub fn delete_link(&self, name: &str) -> Result<(), NetlinkError> {
-        let index = Self::ifindex(name)? as i32;
+        let index = match Self::ifindex(name) {
+            Ok(index) => index as i32,
+            Err(NetlinkError::Kernel(code)) if code == libc::ENODEV || code == libc::ENXIO => return Ok(()),
+            Err(error) => return Err(error),
+        };
         let payload = Self::link_message(index, 0, 0);
-        self.transact(RTM_DELLINK, 0, &payload)
+        match self.transact(RTM_DELLINK, 0, &payload) {
+            Ok(()) | Err(NetlinkError::Kernel(code)) if code == libc::ENODEV || code == libc::ENXIO => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn add_ipv4(&self, name: &str, address: Ipv4Addr, prefix: u8) -> Result<(), NetlinkError> {
