@@ -75,14 +75,69 @@ pub fn mount_proc(target: &Path) -> io::Result<()> {
 }
 
 /// Mount a fresh sysfs instance instead of bind-mounting the host's sysfs tree.
+fn make_mount_tree_read_only(target: &Path) -> io::Result<()> {
+    #[repr(C)]
+    struct MountAttr {
+        attr_set: u64,
+        attr_clr: u64,
+        propagation: u64,
+        userns_fd: u64,
+    }
+    const AT_RECURSIVE: libc::c_uint = 0x8000;
+    const MOUNT_ATTR_RDONLY: u64 = 0x0000_0001;
+    const MOUNT_ATTR_NOSUID: u64 = 0x0000_0002;
+    const MOUNT_ATTR_NODEV: u64 = 0x0000_0004;
+    const MOUNT_ATTR_NOEXEC: u64 = 0x0000_0008;
+    const SYS_MOUNT_SETATTR: libc::c_long = 442;
+    let target = c_path(target)?;
+    let attributes = MountAttr {
+        attr_set: MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC,
+        attr_clr: 0,
+        propagation: 0,
+        userns_fd: 0,
+    };
+    // SAFETY: target and attributes remain valid for the duration of mount_setattr(2).
+    let result = unsafe {
+        libc::syscall(
+            SYS_MOUNT_SETATTR,
+            libc::AT_FDCWD,
+            target.as_ptr(),
+            AT_RECURSIVE,
+            &attributes,
+            std::mem::size_of::<MountAttr>(),
+        )
+    };
+    if result == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 pub fn mount_sys_read_only(target: &Path) -> io::Result<()> {
-    mount_call(
+    let fresh = mount_call(
         Some(Path::new("sysfs")),
         target,
         Some("sysfs"),
         (libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong,
         None,
-    )
+    );
+    match fresh {
+        Ok(()) => Ok(()),
+        Err(error) if matches!(error.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES) | Some(libc::ENODEV)) => {
+            // Some kernels do not permit a new sysfs mount from a non-initial user namespace.
+            // The fallback exposes the host sysfs tree read-only, including all nested mounts.
+            mount_call(
+                Some(Path::new("/sys")),
+                target,
+                None,
+                (libc::MS_BIND | libc::MS_REC) as libc::c_ulong,
+                None,
+            )?;
+            make_mount_tree_read_only(target)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub fn pivot_root_and_detach(new_root: &Path) -> io::Result<()> {
