@@ -858,6 +858,7 @@ impl RaftEngine {
         self.last_heartbeat_ms = Some(now_ms);
         self.reset_election_deadline(now_ms);
         if request.total_length > MAX_SNAPSHOT_BYTES as u64 {
+            self.pending_snapshot = None;
             return Err(RaftError::SnapshotTooLarge);
         }
         if request.offset == 0 {
@@ -871,7 +872,7 @@ impl RaftEngine {
                 data: Vec::new(),
             });
         }
-        let Some(assembly) = self.pending_snapshot.as_mut() else {
+        let Some(mut assembly) = self.pending_snapshot.take() else {
             return Err(RaftError::SnapshotOffset);
         };
         if assembly.term != request.term
@@ -881,42 +882,53 @@ impl RaftEngine {
             || assembly.total_length != request.total_length
             || assembly.checksum != request.checksum
         {
-            self.pending_snapshot = None;
             return Err(RaftError::SnapshotMetadataChanged);
         }
         if request.offset != assembly.data.len() as u64 {
+            self.pending_snapshot = Some(assembly);
             return Err(RaftError::SnapshotOffset);
         }
         assembly.data.extend_from_slice(&request.data);
         if assembly.data.len() as u64 > assembly.total_length {
-            self.pending_snapshot = None;
             return Err(RaftError::SnapshotTooLarge);
         }
         let next_offset = assembly.data.len() as u64;
-        if request.done {
-            if next_offset != assembly.total_length || crc32fast::hash(&assembly.data) != assembly.checksum {
-                self.pending_snapshot = None;
-                return Err(RaftError::InvalidSnapshot("snapshot length or CRC mismatch".to_owned()));
-            }
-            let installed = Snapshot {
-                last_included_index: assembly.last_included_index,
-                last_included_term: assembly.last_included_term,
-                state: assembly.data.clone(),
-            };
-            write_snapshot_atomic(&self.directory.join("snapshot.bin"), &installed)?;
-            let keep_suffix = self.term_at(installed.last_included_index) == Some(installed.last_included_term);
-            if keep_suffix {
-                self.log.retain(|entry| entry.index > installed.last_included_index);
-            } else {
-                self.log.clear();
-            }
-            self.wal.compact_prefix(installed.last_included_index)?;
-            self.snapshot = installed;
-            self.commit_index = self.commit_index.max(self.snapshot.last_included_index);
-            self.last_applied = self.last_applied.max(self.snapshot.last_included_index);
-            self.state_machine = self.snapshot.state.clone();
-            self.pending_snapshot = None;
+        if !request.done {
+            self.pending_snapshot = Some(assembly);
+            return Ok(InstallSnapshotResponse { term: self.current_term, accepted: true, next_offset });
         }
+        if next_offset != assembly.total_length || crc32fast::hash(&assembly.data) != assembly.checksum {
+            return Err(RaftError::InvalidSnapshot("snapshot length or CRC mismatch".to_owned()));
+        }
+        if assembly.last_included_index < self.commit_index {
+            return Ok(InstallSnapshotResponse { term: self.current_term, accepted: false, next_offset });
+        }
+        if assembly.last_included_index == self.commit_index
+            && self.term_at(assembly.last_included_index) != Some(assembly.last_included_term)
+        {
+            return Err(RaftError::InvalidSnapshot("snapshot conflicts with committed log term".to_owned()));
+        }
+
+        let installed = Snapshot {
+            last_included_index: assembly.last_included_index,
+            last_included_term: assembly.last_included_term,
+            state: assembly.data,
+        };
+        let keep_suffix = self.term_at(installed.last_included_index) == Some(installed.last_included_term);
+        // Snapshot file is durable before the WAL is compacted. On crash, recovery
+        // loads the snapshot and drops any old WAL prefix covered by its index.
+        write_snapshot_atomic(&self.directory.join("snapshot.bin"), &installed)?;
+        self.wal.compact_prefix(installed.last_included_index)?;
+        if keep_suffix {
+            self.log.retain(|entry| entry.index > installed.last_included_index);
+        } else {
+            self.wal.truncate_suffix(installed.last_included_index.saturating_add(1))?;
+            self.log.clear();
+        }
+        self.snapshot = installed;
+        self.commit_index = self.snapshot.last_included_index;
+        self.last_applied = self.snapshot.last_included_index;
+        self.state_machine = self.snapshot.state.clone();
         Ok(InstallSnapshotResponse { term: self.current_term, accepted: true, next_offset })
     }
 
