@@ -137,8 +137,9 @@ fn query_dns_tcp(gateway: Ipv4Addr) -> Result<Ipv4Addr, Box<dyn std::error::Erro
 fn run_client(address: Ipv4Addr, gateway: Ipv4Addr) -> Result<(), Box<dyn std::error::Error>> {
     let udp_dns_ip = query_dns_udp(gateway)?;
     let tcp_dns_ip = query_dns_tcp(gateway)?;
-    if udp_dns_ip != address || tcp_dns_ip != address {
-        return Err(format!("DNS mismatch: UDP={udp_dns_ip}, TCP={tcp_dns_ip}, expected={address}").into());
+    let service_ip = Ipv4Addr::new(10, 88, 0, 2);
+    if udp_dns_ip != service_ip || tcp_dns_ip != service_ip {
+        return Err(format!("DNS mismatch: UDP={udp_dns_ip}, TCP={tcp_dns_ip}, expected={service_ip}").into());
     }
 
     let mut tcp = TcpStream::connect((udp_dns_ip, 9000))?;
@@ -150,7 +151,7 @@ fn run_client(address: Ipv4Addr, gateway: Ipv4Addr) -> Result<(), Box<dyn std::e
         return Err("cross-namespace TCP echo mismatch".into());
     }
 
-    let udp = UdpSocket::bind((Ipv4Addr::new(10, 88, 0, 3), 0))?;
+    let udp = UdpSocket::bind((address, 0))?;
     udp.set_read_timeout(Some(Duration::from_secs(4)))?;
     udp.send_to(b"namespace-udp-probe", (udp_dns_ip, 9001))?;
     let mut udp_reply = [0_u8; 19];
