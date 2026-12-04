@@ -91,8 +91,32 @@ fn parse_bytes(input: &str) -> Result<u64, String> {
     } else {
         (normalized, 1)
     };
-    let quantity: u64 = number.parse().map_err(|_| format!("invalid byte quantity: {input}"))?;
-    quantity.checked_mul(multiplier).ok_or_else(|| format!("byte quantity overflows u64: {input}"))
+    let (whole_text, fractional_text) = number.split_once('.').unwrap_or((number, ""));
+    if whole_text.is_empty()
+        || !whole_text.bytes().all(|byte| byte.is_ascii_digit())
+        || !fractional_text.bytes().all(|byte| byte.is_ascii_digit())
+        || fractional_text.len() > 9
+        || (number.contains('.') && fractional_text.is_empty())
+    {
+        return Err(format!("invalid byte quantity: {input}"));
+    }
+    let whole: u64 = whole_text.parse().map_err(|_| format!("invalid byte quantity: {input}"))?;
+    let base = whole
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("byte quantity overflows u64: {input}"))?;
+    if fractional_text.is_empty() {
+        return Ok(base);
+    }
+    let fractional: u64 = fractional_text.parse().map_err(|_| format!("invalid byte quantity: {input}"))?;
+    let scale = 10_u64
+        .checked_pow(fractional_text.len() as u32)
+        .ok_or_else(|| format!("invalid fractional precision: {input}"))?;
+    let extra = fractional
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("byte quantity overflows u64: {input}"))?
+        / scale;
+    base.checked_add(extra)
+        .ok_or_else(|| format!("byte quantity overflows u64: {input}"))
 }
 
 fn parse_cpu_millis(input: &str) -> Result<u64, String> {
@@ -201,6 +225,9 @@ mod tests {
     fn parses_binary_and_decimal_memory_units() {
         assert_eq!(parse_bytes("256M").expect("binary MB"), 256 * 1024 * 1024);
         assert_eq!(parse_bytes("1.5GB").expect("decimal GB"), 1_500_000_000);
+        assert_eq!(parse_bytes("1.25MiB").expect("fractional binary unit"), 1_310_720);
+        assert!(parse_bytes("1.GB").is_err());
+        assert!(parse_bytes("1.1234567890GB").is_err());
     }
 
     #[test]
