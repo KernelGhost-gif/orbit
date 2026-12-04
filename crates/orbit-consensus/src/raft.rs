@@ -397,7 +397,9 @@ impl RaftEngine {
         {
             return Ok(None);
         }
-        self.pre_votes.insert(peer.to_owned());
+        if !self.pre_votes.insert(peer.to_owned()) {
+            return Ok(None);
+        }
         if self.majority(self.pre_votes.len()) {
             return self.start_election(now_ms).map(Some);
         }
@@ -413,12 +415,16 @@ impl RaftEngine {
         self.votes.insert(self.config.id.clone());
         self.persist_hard_state()?;
         self.reset_election_deadline(now_ms);
-        Ok(RequestVoteRequest {
+        let request = RequestVoteRequest {
             term: self.current_term,
             candidate_id: self.config.id.clone(),
             last_log_index: self.last_log_index(),
             last_log_term: self.last_log_term(),
-        })
+        };
+        if self.majority(self.votes.len()) {
+            self.become_leader(now_ms)?;
+        }
+        Ok(request)
     }
 
     pub fn handle_request_vote(&mut self, request: &RequestVoteRequest, now_ms: u64) -> Result<RequestVoteResponse, RaftError> {
