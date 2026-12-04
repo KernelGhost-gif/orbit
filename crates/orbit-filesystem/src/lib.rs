@@ -114,30 +114,16 @@ fn make_mount_tree_read_only(target: &Path) -> io::Result<()> {
     }
 }
 
+/// Bind the host sysfs tree and make every nested mount recursively read-only.
 pub fn mount_sys_read_only(target: &Path) -> io::Result<()> {
-    let fresh = mount_call(
-        Some(Path::new("sysfs")),
+    mount_call(
+        Some(Path::new("/sys")),
         target,
-        Some("sysfs"),
-        (libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong,
         None,
-    );
-    match fresh {
-        Ok(()) => Ok(()),
-        Err(error) if matches!(error.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES) | Some(libc::ENODEV)) => {
-            // Some kernels do not permit a new sysfs mount from a non-initial user namespace.
-            // The fallback exposes the host sysfs tree read-only, including all nested mounts.
-            mount_call(
-                Some(Path::new("/sys")),
-                target,
-                None,
-                (libc::MS_BIND | libc::MS_REC) as libc::c_ulong,
-                None,
-            )?;
-            make_mount_tree_read_only(target)
-        }
-        Err(error) => Err(error),
-    }
+        (libc::MS_BIND | libc::MS_REC) as libc::c_ulong,
+        None,
+    )?;
+    make_mount_tree_read_only(target)
 }
 
 pub fn pivot_root_and_detach(new_root: &Path) -> io::Result<()> {
