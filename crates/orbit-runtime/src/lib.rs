@@ -10,6 +10,7 @@ use std::ffi::{c_void, CString, OsString};
 use std::fs;
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
