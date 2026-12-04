@@ -64,3 +64,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: bash scripts/security-audit.sh
+
+  privileged-container-gate:
+    name: Privileged Alpine container isolation gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Run real Alpine container with kernel isolation checks
+        env:
+          ORBIT_PRIVILEGED_TESTS: "1"
+          ORBIT_HOME: /tmp/orbit-ci-home
+          ORBIT_CGROUP_ROOT: /sys/fs/cgroup
+        run: |
+          CARGO_BIN="$(command -v cargo)"
+          RUSTC_BIN="$(rustup which rustc)"
+          sudo env \
+            "PATH=$PATH" \
+            "CARGO_HOME=$CARGO_HOME" \
+            "RUSTUP_HOME=$RUSTUP_HOME" \
+            "RUSTC=$RUSTC_BIN" \
+            "ORBIT_PRIVILEGED_TESTS=$ORBIT_PRIVILEGED_TESTS" \
+            "ORBIT_HOME=$ORBIT_HOME" \
+            "ORBIT_CGROUP_ROOT=$ORBIT_CGROUP_ROOT" \
+            "$CARGO_BIN" test -p orbit-cli --test container_gate -- --nocapture

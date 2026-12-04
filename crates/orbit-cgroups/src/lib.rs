@@ -34,12 +34,21 @@ impl CgroupV2 {
         let quota = limits.resources.cpu_millis.checked_mul(limits.cpu_period_us)
             .and_then(|value| value.checked_div(1000))
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "CPU quota overflow"))?;
-        for (name, value) in [
-            ("cpu.max", format!("{quota} {}\n", limits.cpu_period_us)),
-            ("memory.max", format!("{}\n", limits.resources.memory_bytes)),
-            ("memory.swap.max", format!("{}\n", limits.memory_swap_max)),
-            ("pids.max", format!("{}\n", limits.pids_max)),
-        ] { fs::write(path.join(name), value)?; }
+        let write_result = (|| {
+            for (name, value) in [
+                ("cpu.max", format!("{quota} {}\n", limits.cpu_period_us)),
+                ("memory.max", format!("{}\n", limits.resources.memory_bytes)),
+                ("memory.swap.max", format!("{}\n", limits.memory_swap_max)),
+                ("pids.max", format!("{}\n", limits.pids_max)),
+            ] {
+                fs::write(path.join(name), value)?;
+            }
+            Ok::<(), io::Error>(())
+        })();
+        if let Err(error) = write_result {
+            let _ = fs::remove_dir(&path);
+            return Err(error);
+        }
         Ok(Self { path })
     }
     pub fn attach_pid(&self, pid: u32) -> io::Result<()> {

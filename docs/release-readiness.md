@@ -16,7 +16,7 @@
 
 ## Not verified
 
-- Running containers or the required Alpine shell gate.
+- The privileged Alpine container gate is implemented in `crates/orbit-cli/tests/container_gate.rs` and runs only when `ORBIT_PRIVILEGED_TESTS=1`; its latest CI result is the authority for whether the gate passes.
 - Actual kernel seccomp enforcement, PID 1 behavior, signal forwarding under workload exit storms, or descriptor leak stress.
 - Namespace/user-map/cgroup/mount setup in a privileged test VM.
 - Veth/bridge/VXLAN setup, cluster DNS, or port forwarding.

@@ -6,6 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 [dependencies]
 libc.workspace = true
+orbit-core = { path = "../orbit-core" }
+orbit-namespaces = { path = "../orbit-namespaces" }
+orbit-cgroups = { path = "../orbit-cgroups" }
+orbit-filesystem = { path = "../orbit-filesystem" }
 
 [lints]
 workspace = true

@@ -38,7 +38,13 @@ Supporting directories contain the protobuf service contract, React dashboard, i
 
 ## Quick start
 
-Requirements: Linux, Rust stable with the 2024 edition, and (for the dashboard) Node.js 22 or later.
+Requirements: Linux with user/PID/mount/network/UTS/IPC namespaces, OverlayFS, cgroup v2 with delegated `cpu`, `memory`, and `pids` controllers, and a kernel supporting recursive `mount_setattr`. Rust stable with the 2024 edition is required for development; Node.js 22 or later is required for the dashboard.
+
+Run an OCI image using the integrated runtime:
+
+    sudo ORBIT_CGROUP_ROOT=/sys/fs/cgroup cargo run -p orbit-cli -- run --cpu 1 --memory 256M --pids 128 alpine:latest -- /bin/sh
+
+The command pulls the platform-matched Alpine manifest from Docker Hub, validates layer digests and archive paths, installs the rootfs cache, starts a fresh `orbit` re-exec helper, creates the namespace child, installs UID/GID maps and cgroup limits before release, and launches the command under the container PID 1 supervisor. Hosts using systemd delegation should set `ORBIT_CGROUP_ROOT` to a delegated cgroup v2 subtree with the requested controllers enabled. The privileged integration gate is required before treating this launch path as certified.
 
     cargo fmt --all
     cargo clippy --workspace --all-targets -- -D warnings

@@ -50,25 +50,93 @@ pub fn mount_overlay(lower: &Path, upper: &Path, work: &Path, merged: &Path) -> 
     mount_call(None, merged, Some("overlay"), 0, Some(&options))
 }
 
+pub fn bind_mount(source: &Path, target: &Path, read_only: bool) -> io::Result<()> {
+    mount_call(
+        Some(source),
+        target,
+        None,
+        (libc::MS_BIND | libc::MS_REC) as libc::c_ulong,
+        None,
+    )?;
+    if read_only {
+        mount_call(
+            None,
+            target,
+            None,
+            (libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong,
+            None,
+        )?;
+    }
+    Ok(())
+}
+
 pub fn mount_proc(target: &Path) -> io::Result<()> {
     mount_call(Some(Path::new("proc")), target, Some("proc"), (libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong, None)
 }
 
 /// Mount a fresh sysfs instance instead of bind-mounting the host's sysfs tree.
+fn make_mount_tree_read_only(target: &Path) -> io::Result<()> {
+    #[repr(C)]
+    struct MountAttr {
+        attr_set: u64,
+        attr_clr: u64,
+        propagation: u64,
+        userns_fd: u64,
+    }
+    const AT_RECURSIVE: libc::c_uint = 0x8000;
+    const MOUNT_ATTR_RDONLY: u64 = 0x0000_0001;
+    const MOUNT_ATTR_NOSUID: u64 = 0x0000_0002;
+    const MOUNT_ATTR_NODEV: u64 = 0x0000_0004;
+    const MOUNT_ATTR_NOEXEC: u64 = 0x0000_0008;
+    const SYS_MOUNT_SETATTR: libc::c_long = 442;
+    let target = c_path(target)?;
+    let attributes = MountAttr {
+        attr_set: MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC,
+        attr_clr: 0,
+        propagation: 0,
+        userns_fd: 0,
+    };
+    // SAFETY: target and attributes remain valid for the duration of mount_setattr(2).
+    let result = unsafe {
+        libc::syscall(
+            SYS_MOUNT_SETATTR,
+            libc::AT_FDCWD,
+            target.as_ptr(),
+            AT_RECURSIVE,
+            &attributes,
+            std::mem::size_of::<MountAttr>(),
+        )
+    };
+    if result == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Bind the host sysfs tree and make every nested mount recursively read-only.
 pub fn mount_sys_read_only(target: &Path) -> io::Result<()> {
     mount_call(
-        Some(Path::new("sysfs")),
+        Some(Path::new("/sys")),
         target,
-        Some("sysfs"),
-        (libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong,
         None,
-    )
+        (libc::MS_BIND | libc::MS_REC) as libc::c_ulong,
+        None,
+    )?;
+    make_mount_tree_read_only(target)
 }
 
 pub fn pivot_root_and_detach(new_root: &Path) -> io::Result<()> {
     let new_root = ensure_root_is_not_host_root(new_root)?;
     let old_root = new_root.join(".orbit-old-root");
-    std::fs::create_dir_all(&old_root)?;
+    match std::fs::symlink_metadata(&old_root) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "old-root mountpoint is not a real directory"));
+        }
+        Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, "old-root mountpoint already exists")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => std::fs::create_dir(&old_root)?,
+        Err(error) => return Err(error),
+    }
     let new_root_c = c_path(&new_root)?;
     let old_root_c = c_path(&old_root)?;
     // SAFETY: canonical non-host-root paths are supplied by the isolated child.

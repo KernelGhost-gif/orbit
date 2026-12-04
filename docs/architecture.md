@@ -12,7 +12,7 @@ The intended runtime has three process roles:
 2. A privileged node supervisor performs kernel operations. Tokio worker threads must never call fork and then run Rust code in the child.
 3. A single-threaded re-exec helper starts as a fresh executable image and performs namespace, mount, cgroup, capability and seccomp setup before execve of the workload.
 
-The re-exec design is required because allocator, libc and runtime locks may be held by other threads at fork time. The current namespace crate exposes the child-side unshare and parent-side user-map primitives; a race-free clone3/eventfd/pipe supervisor and full handshake are not yet integrated.
+The re-exec design is required because allocator, libc and runtime locks may be held by other threads at fork time. The CLI uses safe process spawning to re-exec its own executable into the hidden `__orbit-init` entry point. That fresh single-threaded helper calls `clone(2)` with the required namespaces, receives a child READY notification, writes setgroups/uid_map/gid_map, attaches the stopped child to a cgroup v2 leaf, and sends GO over a separate pipe. The child does not continue until the parent has completed those operations. The helper owns signal forwarding and waitpid reaping; the namespace init process reaps workload descendants.
 
 ## Kernel isolation primitives
 
@@ -21,11 +21,11 @@ The re-exec design is required because allocator, libc and runtime locks may be 
 - orbit-filesystem provides private mount propagation, OverlayFS mount validation, proc/sys mount helpers, and pivot-root detachment.
 - orbit-runtime builds an architecture-gated seccomp-BPF deny filter, drops capabilities, closes inherited descriptors, forwards signals, and reaps exited children.
 
-These functions require Linux and the corresponding kernel configuration/privileges. They are not called automatically by the CLI. The seccomp filter is a deny-list foundation, not a complete allow-list; it must not be treated as sufficient hostile-workload isolation by itself.
+These functions require Linux and the corresponding kernel configuration/privileges. The `orbit run` CLI calls them through the re-exec helper. The sysfs tree is recursively made read-only with `mount_setattr(AT_RECURSIVE)`; the seccomp filter is a deny-list baseline, not a complete allow-list, and must not be treated as sufficient hostile-workload isolation by itself.
 
 ## Image layers and filesystem safety
 
-orbit-image normalizes archive member paths and classifies OCI whiteout markers. It does not yet extract OCI tarballs or validate symlink/hardlink targets using race-free openat2 RESOLVE_BENEATH and RESOLVE_NO_MAGICLINKS operations. Do not process untrusted layers using a generic filesystem extraction routine.
+orbit-image pulls Docker Hub OCI/Docker manifests and compressed layer blobs over authenticated HTTPS, verifies SHA-256 digests, applies OCI whiteouts, and extracts files while checking every parent component and symlink target remains beneath the private rootfs. This implementation canonicalizes paths while extracting into a user-owned private staging directory; it is not a substitute for a kernel-enforced openat2-based extractor against a concurrent local attacker. The image cache is atomically renamed into place only after all layers have been applied.
 
 ## Networking
 
