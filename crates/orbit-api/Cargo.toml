@@ -10,3 +10,6 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 orbit-core = { path = "../orbit-core" }
+
+[lints]
+workspace = true
