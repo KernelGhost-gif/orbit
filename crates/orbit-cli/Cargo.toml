@@ -14,5 +14,8 @@ orbit-core = { path = "../orbit-core" }
 orbit-runtime = { path = "../orbit-runtime" }
 orbit-image = { path = "../orbit-image" }
 
+[dev-dependencies]
+libc.workspace = true
+
 [lints]
 workspace = true
