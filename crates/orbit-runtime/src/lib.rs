@@ -565,7 +565,7 @@ fn wait_for_container(child_pid: libc::pid_t) -> io::Result<i32> {
             let error = io::Error::last_os_error();
             match error.raw_os_error() {
                 Some(libc::EINTR) => continue,
-                Some(libc::ECHILD) => return Err(io::Error::new(io::ErrorKind::Other, "container child was reaped without status")),
+                Some(libc::ECHILD) => return Err(io::Error::other("container child was reaped without status")),
                 _ => return Err(error),
             }
         }
