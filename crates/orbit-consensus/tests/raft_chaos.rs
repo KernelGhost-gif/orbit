@@ -1,5 +1,5 @@
 #![deny(warnings)]
-use orbit_consensus::{AppendEntriesRequest, RaftConfig, RaftEngine, RaftRole};
+use orbit_consensus::{AppendEntriesRequest, RaftConfig, RaftEngine, RaftRole, Wal};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -303,4 +303,33 @@ fn a_process_killed_by_sigkill_recovers_its_durable_log() {
     let index = restarted.append_client_command(b"after-restart".to_vec()).expect("propose after restart");
     assert!(index > 1);
     fs::remove_dir_all(directory).expect("cleanup crash directory");
+}
+
+#[test]
+fn sigkill_during_wal_replacement_keeps_the_previous_durable_segment() {
+    let directory = root(9002);
+    fs::create_dir_all(&directory).expect("create WAL crash directory");
+    let executable = env!("CARGO_BIN_EXE_raft_crash_peer");
+    let mut child = Command::new(executable)
+        .arg(&directory)
+        .arg("wal-rewrite")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn WAL compaction process");
+    let output = child.stdout.take().expect("child stdout");
+    let mut output = BufReader::new(output);
+    let mut ready = String::new();
+    output.read_line(&mut ready).expect("read WAL helper readiness");
+    assert_eq!(ready.trim(), "READY");
+    child.kill().expect("SIGKILL while replacement segment is incomplete");
+    let status = child.wait().expect("wait WAL process");
+    assert!(!status.success());
+
+    let wal = Wal::open(&directory.join("raft.wal")).expect("recover original WAL after interrupted replacement");
+    assert_eq!(wal.records().len(), 2);
+    assert_eq!(wal.records()[0].payload, b"committed-before-rewrite");
+    assert_eq!(wal.records()[1].payload, b"committed-before-rewrite-2");
+    assert!(directory.join(".raft.wal.rewrite.interrupted").exists());
+    fs::remove_dir_all(directory).expect("cleanup WAL crash directory");
 }
