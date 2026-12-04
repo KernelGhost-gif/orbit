@@ -43,17 +43,15 @@ grep -Eiq 'permission denied|operation not permitted' /tmp/orbit-mount.err || ex
 touch /sys/orbit-write-probe 2>/dev/null && exit 31
 echo test > /proc/sys/kernel/hostname 2>/dev/null && exit 32
 
-# Exceed the task limit. Fork attempts must fail while pids.current never exceeds pids.max.
+# Exceed the task limit; pids.events.max must record rejected task creation.
 i=0
 while [ "$i" -lt 64 ]; do
-    sleep 20 >/dev/null 2>&1 &
+    sleep 1 >/dev/null 2>&1 &
     i=$((i + 1))
 done
-CURRENT="$(cat "$CGROUP_DIR/pids.current")"
-MAX="$(cat "$CGROUP_DIR/pids.max")"
-test "$CURRENT" -le "$MAX" || exit 33
-kill $(jobs -p) 2>/dev/null
 wait 2>/dev/null
+PIDS_MAX_EVENTS="$(awk '$1 == "max" { print $2 }' "$CGROUP_DIR/pids.events")"
+test -n "$PIDS_MAX_EVENTS" && test "$PIDS_MAX_EVENTS" -gt 0 || exit 33
 
 # Allocate substantially more anonymous memory than memory.max and verify cgroup OOM accounting.
 busybox awk 'BEGIN { for (i = 0; i < 2000000; i++) values[i] = "01234567890123456789012345678901"; print "unexpected allocation success" }' >/dev/null 2>&1
