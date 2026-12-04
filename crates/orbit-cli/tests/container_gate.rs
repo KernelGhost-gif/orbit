@@ -12,6 +12,8 @@ fn alpine_container_pid_mount_cgroup_and_seccomp_gate() {
     assert_eq!(unsafe { libc::geteuid() }, 0, "privileged gate must run as root");
 
     let nonce = std::process::id();
+    let host_hostname_before = fs::read_to_string("/proc/sys/kernel/hostname")
+        .expect("read host UTS hostname");
     let root = std::env::temp_dir().join(format!("orbit-cli-gate-{nonce}"));
     let marker = std::env::temp_dir().join(format!("orbit-host-only-{nonce}"));
     let _ = fs::remove_dir_all(&root);
@@ -39,9 +41,14 @@ MOUNT_STATUS=$?
 test "$MOUNT_STATUS" -ne 0 || exit 29
 grep -Eiq 'permission denied|operation not permitted' /tmp/orbit-mount.err || exit 30
 
-# /sys is bind-mounted read-only and /proc is a fresh namespace procfs.
+# /sys is recursively read-only. The hostname sysctl is writable only in this
+# container's private UTS namespace; the host value is checked after the run.
 touch /sys/orbit-write-probe 2>/dev/null && exit 31
-echo test > /proc/sys/kernel/hostname 2>/dev/null && exit 32
+echo orbit-uts-probe > /proc/sys/kernel/hostname 2>/dev/null || exit 32
+test "$(cat /proc/sys/kernel/hostname)" = "orbit-uts-probe" || exit 33
+
+# procfs does not permit creating arbitrary files, even at its top-level mount.
+touch /proc/orbit-write-probe 2>/dev/null && exit 34
 
 # Exceed the task limit; pids.events.max must record rejected task creation.
 i=0
@@ -51,12 +58,12 @@ while [ "$i" -lt 64 ]; do
 done
 wait 2>/dev/null
 PIDS_MAX_EVENTS="$(awk '$1 == "max" { print $2 }' "$CGROUP_DIR/pids.events")"
-test -n "$PIDS_MAX_EVENTS" && test "$PIDS_MAX_EVENTS" -gt 0 || exit 33
+test -n "$PIDS_MAX_EVENTS" && test "$PIDS_MAX_EVENTS" -gt 0 || exit 35
 
 # Allocate substantially more anonymous memory than memory.max and verify cgroup OOM accounting.
 busybox awk 'BEGIN { for (i = 0; i < 2000000; i++) values[i] = "01234567890123456789012345678901"; print "unexpected allocation success" }' >/dev/null 2>&1
 OOM_KILLS="$(awk '$1 == "oom_kill" { print $2 }' "$CGROUP_DIR/memory.events")"
-test -n "$OOM_KILLS" && test "$OOM_KILLS" -gt 0 || exit 34
+test -n "$OOM_KILLS" && test "$OOM_KILLS" -gt 0 || exit 36
 exit 0
 "#;
 
@@ -83,6 +90,12 @@ exit 0
     let _ = fs::remove_file(&marker);
     let _ = fs::remove_dir_all(&root);
 
+    let host_hostname_after = fs::read_to_string("/proc/sys/kernel/hostname")
+        .expect("re-read host UTS hostname");
+    assert_eq!(
+        host_hostname_after, host_hostname_before,
+        "container hostname change escaped the private UTS namespace"
+    );
     assert!(
         output.status.success(),
         "ORBIT Alpine kernel gate failed with {:?}\nstdout:\n{}\nstderr:\n{}",
