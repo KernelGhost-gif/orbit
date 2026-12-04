@@ -313,6 +313,10 @@ impl RaftEngine {
         &self.log
     }
 
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
+    }
+
     pub fn state_machine(&self) -> &[u8] {
         &self.state_machine
     }
