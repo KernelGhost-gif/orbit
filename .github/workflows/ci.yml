@@ -91,3 +91,25 @@ jobs:
             "ORBIT_HOME=$ORBIT_HOME" \
             "ORBIT_CGROUP_ROOT=$ORBIT_CGROUP_ROOT" \
             "$CARGO_BIN" test -p orbit-cli --test container_gate -- --nocapture
+
+  privileged-network-gate:
+    name: Privileged two-container network gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run namespace veth bridge DNS and forwarding gate
+        env:
+          ORBIT_PRIVILEGED_TESTS: "1"
+        run: |
+          CARGO_BIN="$(command -v cargo)"
+          RUSTC_BIN="$(rustup which rustc)"
+          sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" "RUSTC=$RUSTC_BIN" "ORBIT_PRIVILEGED_TESTS=1" "$CARGO_BIN" test -p orbit-network --test netns_gate -- --nocapture
+      - name: Run two real Alpine container networking gate
+        env:
+          ORBIT_PRIVILEGED_TESTS: "1"
+        run: |
+          CARGO_BIN="$(command -v cargo)"
+          RUSTC_BIN="$(rustup which rustc)"
+          sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" "RUSTC=$RUSTC_BIN" "ORBIT_PRIVILEGED_TESTS=1" "ORBIT_CGROUP_ROOT=/sys/fs/cgroup" "$CARGO_BIN" test -p orbit-cli --test network_container_gate -- --nocapture
