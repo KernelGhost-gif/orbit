@@ -506,7 +506,7 @@ impl ServiceDns {
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                 Err(error) => return Err(error),
             };
-            if length < 12 || length > 4096 {
+            if !(12..=4096).contains(&length) {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid DNS TCP frame length"));
             }
             let mut request = vec![0_u8; length];
