@@ -1,7 +1,5 @@
 #![deny(warnings)]
-use orbit_consensus::{
-    AppendEntriesRequest, RaftConfig, RaftEngine, RaftRole, WalRecord,
-};
+use orbit_consensus::{AppendEntriesRequest, RaftConfig, RaftEngine, RaftRole};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -146,11 +144,16 @@ fn deliver_all_to_c_out_of_order(
             entries: vec![entry.clone()],
             leader_commit: b.commit_index(),
         };
-        if rng.range(7) == 0 {
-            // Drop once, then retry the same packet.
+        let attempts = if rng.range(7) == 0 { 2 } else { 1 };
+        let mut delivered = None;
+        for attempt in 0..attempts {
+            if attempts == 2 && attempt == 0 {
+                continue; // Simulate a dropped first transmission and retry below.
+            }
+            delivered = Some(c.handle_append_entries(&request, local_time(base + entry.index + attempt, rng.skew()))
+                .expect("C handles ordered repair"));
         }
-        let response = c.handle_append_entries(&request, local_time(base + entry.index, rng.skew()))
-            .expect("C handles ordered repair");
+        let response = delivered.expect("at least one packet delivery");
         assert!(response.success, "ordered retry should repair entry {}", entry.index);
         b.record_append_response("c", &response).expect("B records C's progress");
         if rng.range(5) == 0 {
