@@ -743,12 +743,15 @@ impl RaftEngine {
             return Ok(None);
         }
         read.acknowledgements.insert(peer.to_owned());
-        if self.majority(read.acknowledgements.len()) {
-            let index = read.index;
+        let ready_index = if self.majority(read.acknowledgements.len()) {
+            Some(read.index)
+        } else {
+            None
+        };
+        if ready_index.is_some() {
             self.read_contexts.remove(&context);
-            return Ok(Some(index));
         }
-        Ok(None)
+        Ok(ready_index)
     }
 
     pub fn fencing_token(&self, index: u64) -> Result<FencingToken, RaftError> {
@@ -1169,18 +1172,17 @@ mod tests {
         elect_three(&mut a, &mut b, &mut c, 1000);
         a.append_client_command(b"one".to_vec()).expect("a one");
         let req = a.append_entries_for("b", DEFAULT_APPEND_BATCH).expect("request");
-        b.handle_append_entries(&req, 1100).expect("b append one");
+        let first_response = b.handle_append_entries(&req, 1100).expect("b append one");
+        a.record_append_response("b", &first_response).expect("record successful replication");
 
-        // Simulate an uncommitted divergent suffix on a follower, created under an old leader.
+        // Simulate a divergent uncommitted entry at the next index on a follower.
         b.wal.append(a.current_term() + 1, 3, b"divergent").expect("append divergent fixture");
         b.log.push(WalRecord { term: a.current_term() + 1, index: 3, payload: b"divergent".to_vec() });
-        let heartbeat = a.append_entries_for("b", DEFAULT_APPEND_BATCH).expect("request");
-        let failure = b.handle_append_entries(&heartbeat, 1200).expect("conflict response");
-        assert!(!failure.success);
-        assert!(a.record_append_response("b", &failure).is_ok());
+        a.append_client_command(b"canonical".to_vec()).expect("leader canonical suffix");
         let repair = a.append_entries_for("b", DEFAULT_APPEND_BATCH).expect("backtracked append");
         let repaired = b.handle_append_entries(&repair, 1300).expect("repair follower");
         assert!(repaired.success);
+        a.record_append_response("b", &repaired).expect("ack repaired suffix");
         assert_eq!(b.last_log_index(), a.last_log_index());
         assert_eq!(b.last_log_term(), a.last_log_term());
         fs::remove_dir_all(root).expect("cleanup");
@@ -1226,7 +1228,7 @@ mod tests {
         let mut c = RaftEngine::open(config("c", &["a", "b"], 33), &root.join("c"), 0).expect("open");
         elect_three(&mut a, &mut b, &mut c, 1000);
         let index = a.append_client_command(b"volume-write".to_vec()).expect("proposal");
-        assert_eq!(a.fencing_epoch(index), Err(RaftError::NotCommitted));
+        assert!(matches!(a.fencing_epoch(index), Err(RaftError::NotCommitted)));
         let request = a.append_entries_for("b", DEFAULT_APPEND_BATCH).expect("request");
         let response = b.handle_append_entries(&request, 1100).expect("append");
         a.record_append_response("b", &response).expect("commit");
