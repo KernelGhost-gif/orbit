@@ -33,7 +33,7 @@ pub fn normalize_layer_path(path: &Path) -> Result<PathBuf, LayerError> {
 
 pub fn classify_whiteout(path: &Path) -> Result<(PathBuf, Whiteout), LayerError> {
     let normalized = normalize_layer_path(path)?;
-    let Some(name) = normalized.file_name().and_then(|name| name.to_str()) else {
+    let Some(name) = normalized.file_name().and_then(|name| name.to_str()).map(str::to_owned) else {
         return Ok((normalized, Whiteout::None));
     };
     let parent = normalized.parent().unwrap_or_else(|| Path::new(""));
