@@ -370,10 +370,23 @@ fn unpack_entries<R: Read>(root: &Path, mut archive: Archive<R>) -> Result<(), I
         let kind = entry.header().entry_type();
 
         if kind == EntryType::Directory {
-            if destination.exists() && !destination.is_dir() {
-                remove_existing(&destination)?;
+            match fs::symlink_metadata(&destination) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    let resolved = destination.canonicalize();
+                    if !resolved.as_ref().is_ok_and(|path| path.starts_with(root) && path.is_dir()) {
+                        remove_existing(&destination)?;
+                    }
+                }
+                Ok(metadata) if !metadata.is_dir() => remove_existing(&destination)?,
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
             }
             fs::create_dir_all(&destination)?;
+            let canonical_destination = destination.canonicalize()?;
+            if !canonical_destination.starts_with(root) {
+                return Err(ImageError::UnsafeArchive(destination.display().to_string()));
+            }
             let mode = entry.header().mode().unwrap_or(0o755) & 0o777;
             fs::set_permissions(&destination, fs::Permissions::from_mode(mode))?;
         } else if kind == EntryType::Regular || kind == EntryType::Continuous {
