@@ -519,7 +519,7 @@ fn orbit_runtime_close_fds_and_drop_privileges() -> io::Result<()> {
     install_seccomp()
 }
 
-unsafe extern "C" fn child_entry(argument: *mut c_void) -> libc::c_int {
+extern "C" fn child_entry(argument: *mut c_void) -> libc::c_int {
     // SAFETY: argument points to the parent's ChildConfig allocation, inherited by clone's COW VM.
     let config = unsafe { &*(argument.cast::<ChildConfig>()) };
     // SAFETY: close the unused ends of the two handshake pipes in the child.
