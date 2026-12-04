@@ -211,6 +211,32 @@ fn prepare_state(rootfs: &Path, state_dir: &Path) -> io::Result<(PathBuf, PathBu
     Ok((rootfs, upper, work, merged))
 }
 
+
+fn ensure_mount_directory(root: &Path, relative: &Path) -> io::Result<PathBuf> {
+    let root = root.canonicalize()?;
+    let mut current = root.clone();
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "mount path must be a normal relative path"));
+        };
+        let next = current.join(name);
+        match fs::symlink_metadata(&next) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("refusing symlink mountpoint {}", next.display())));
+            }
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("mountpoint {} is not a directory", next.display()))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir(&next)?,
+            Err(error) => return Err(error),
+        }
+        current = next.canonicalize()?;
+        if !current.starts_with(&root) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "mountpoint escaped the new root"));
+        }
+    }
+    Ok(current)
+}
+
 fn child_mount_setup(config: &ChildConfig) -> io::Result<()> {
     let upper = config.state_dir.join("upper");
     let work = config.state_dir.join("work");
@@ -220,7 +246,7 @@ fn child_mount_setup(config: &ChildConfig) -> io::Result<()> {
     mount_overlay(&config.rootfs, &upper, &work, &merged)?;
 
     for directory in ["proc", "sys", "dev", "dev/pts", "tmp", "run"] {
-        fs::create_dir_all(merged.join(directory))?;
+        ensure_mount_directory(&merged, Path::new(directory))?;
     }
     mount_proc(&merged.join("proc"))?;
     mount_sys_read_only(&merged.join("sys"))?;
