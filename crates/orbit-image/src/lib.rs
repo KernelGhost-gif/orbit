@@ -235,6 +235,9 @@ pub fn pull_image(reference: &str, cache_root: &Path) -> Result<PathBuf, ImageEr
 
 fn safe_parent(root: &Path, relative: &Path) -> Result<PathBuf, ImageError> {
     let root = root.canonicalize()?;
+    if relative.as_os_str().is_empty() {
+        return Ok(root);
+    }
     let normalized = normalize_layer_path(relative)
         .map_err(|_| ImageError::UnsafeArchive(relative.display().to_string()))?;
     let mut current = root.clone();
@@ -334,7 +337,7 @@ fn unpack_entries<R: Read>(root: &Path, mut archive: Archive<R>) -> Result<(), I
             Err(_) if original_path == Path::new(".") => continue,
             Err(_) => return Err(ImageError::UnsafeArchive(original_path.display().to_string())),
         };
-        let (whiteout_path, whiteout) = classify_whiteout(&relative)
+        let (_, whiteout) = classify_whiteout(&relative)
             .map_err(|_| ImageError::UnsafeArchive(relative.display().to_string()))?;
         match whiteout {
             crate::Whiteout::Remove(target) => {
@@ -418,7 +421,6 @@ fn unpack_entries<R: Read>(root: &Path, mut archive: Archive<R>) -> Result<(), I
             fs::hard_link(source, destination)?;
         } else {
             // Device nodes, FIFOs and sockets are intentionally not materialized from images.
-            let _ = whiteout_path;
         }
     }
     Ok(())
