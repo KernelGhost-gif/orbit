@@ -13,6 +13,7 @@ orbit-consensus = { path = "../orbit-consensus" }
 orbit-core = { path = "../orbit-core" }
 orbit-runtime = { path = "../orbit-runtime" }
 orbit-image = { path = "../orbit-image" }
+orbit-network = { path = "../orbit-network" }
 
 [dev-dependencies]
 libc.workspace = true
