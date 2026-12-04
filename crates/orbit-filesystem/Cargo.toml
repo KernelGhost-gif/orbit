@@ -6,7 +6,6 @@ license.workspace = true
 rust-version.workspace = true
 [dependencies]
 libc.workspace = true
-orbit-core = { path = "../orbit-core" }
 
 [lints]
 workspace = true
