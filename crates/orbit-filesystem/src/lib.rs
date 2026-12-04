@@ -88,7 +88,14 @@ pub fn mount_sys_read_only(target: &Path) -> io::Result<()> {
 pub fn pivot_root_and_detach(new_root: &Path) -> io::Result<()> {
     let new_root = ensure_root_is_not_host_root(new_root)?;
     let old_root = new_root.join(".orbit-old-root");
-    std::fs::create_dir_all(&old_root)?;
+    match std::fs::symlink_metadata(&old_root) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "old-root mountpoint is not a real directory"));
+        }
+        Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, "old-root mountpoint already exists")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => std::fs::create_dir(&old_root)?,
+        Err(error) => return Err(error),
+    }
     let new_root_c = c_path(&new_root)?;
     let old_root_c = c_path(&old_root)?;
     // SAFETY: canonical non-host-root paths are supplied by the isolated child.
