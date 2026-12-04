@@ -473,15 +473,36 @@ pub fn drop_all_capabilities() -> io::Result<()> {
     struct CapData { effective: u32, permitted: u32, inheritable: u32 }
     const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 
-    for capability in 0..=40 {
-        // SAFETY: PR_CAPBSET_DROP accepts the capability index as a scalar.
-        let result = unsafe { libc::prctl(libc::PR_CAPBSET_DROP, capability, 0, 0, 0) };
-        if result == -1 {
+    const CAP_SETPCAP: libc::c_int = 8;
+    for capability in (0..=40).filter(|capability| *capability != CAP_SETPCAP) {
+        // PR_CAPBSET_READ distinguishes capabilities already absent from the bounding set.
+        // SAFETY: PR_CAPBSET_READ receives only a scalar capability index.
+        let present = unsafe { libc::prctl(libc::PR_CAPBSET_READ, capability, 0, 0, 0) };
+        if present == -1 {
             let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::EINVAL) {
-                return Err(error);
+            if error.raw_os_error() == Some(libc::EINVAL) {
+                continue;
             }
+            return Err(error);
         }
+        if present == 0 {
+            continue;
+        }
+        // SAFETY: PR_CAPBSET_DROP takes a capability number as a scalar argument.
+        if unsafe { libc::prctl(libc::PR_CAPBSET_DROP, capability, 0, 0, 0) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    // Drop CAP_SETPCAP only after all other bounding-set entries have been removed.
+    // SAFETY: the capability is read before dropping and the operation uses scalar arguments.
+    let setpcap_present = unsafe { libc::prctl(libc::PR_CAPBSET_READ, CAP_SETPCAP, 0, 0, 0) };
+    if setpcap_present == -1 && io::Error::last_os_error().raw_os_error() != Some(libc::EINVAL) {
+        return Err(io::Error::last_os_error());
+    }
+    if setpcap_present == 1
+        && unsafe { libc::prctl(libc::PR_CAPBSET_DROP, CAP_SETPCAP, 0, 0, 0) } == -1
+    {
+        return Err(io::Error::last_os_error());
     }
     let header = CapHeader { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
     let data = [CapData { effective: 0, permitted: 0, inheritable: 0 }; 2];
