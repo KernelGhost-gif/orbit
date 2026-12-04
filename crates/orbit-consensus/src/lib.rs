@@ -1,9 +1,11 @@
 #![deny(warnings)]
 use orbit_core::FencingToken;
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use thiserror::Error;
+
 const MAGIC: [u8; 4] = *b"ORBW";
 const HEADER_LEN: usize = 28;
 const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
@@ -91,6 +93,7 @@ fn recover(file: &mut File) -> Result<Vec<WalRecord>, WalError> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Role { Follower, Candidate, Leader }
+
 #[derive(Clone, Debug)]
 pub struct RaftNode {
     id: String,
@@ -98,39 +101,76 @@ pub struct RaftNode {
     term: u64,
     voted_for: Option<String>,
     role: Role,
-    votes: usize,
+    votes: HashSet<String>,
     committed_index: u64,
 }
+
 impl RaftNode {
     pub fn new(id: impl Into<String>, members: usize) -> io::Result<Self> {
         let id = id.into();
         if id.is_empty() || members == 0 || members & 1 == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "node ID and odd non-zero membership are required"));
         }
-        Ok(Self { id, members, term: 0, voted_for: None, role: Role::Follower, votes: 0, committed_index: 0 })
+        Ok(Self {
+            id, members, term: 0, voted_for: None, role: Role::Follower,
+            votes: HashSet::new(), committed_index: 0,
+        })
     }
+
     pub fn start_pre_vote(&self) -> u64 { self.term.saturating_add(1) }
+
     pub fn start_election(&mut self) -> u64 {
         self.term = self.term.saturating_add(1);
         self.role = Role::Candidate;
         self.voted_for = Some(self.id.clone());
-        self.votes = 1;
+        self.votes.clear();
+        self.votes.insert(self.id.clone());
         self.term
     }
-    pub fn record_vote(&mut self, term: u64, granted: bool) -> bool {
+
+    /// Record a granted vote once per voter and term. The transport must authenticate voter IDs.
+    pub fn record_vote(&mut self, voter_id: &str, term: u64, granted: bool) -> bool {
         if self.role != Role::Candidate || term != self.term || !granted { return false; }
-        self.votes = self.votes.saturating_add(1);
-        if self.votes >= self.members / 2 + 1 { self.role = Role::Leader; return true; }
+        if !self.votes.insert(voter_id.to_owned()) { return false; }
+        if self.votes.len() >= self.members / 2 + 1 {
+            self.role = Role::Leader;
+            return true;
+        }
         false
     }
+
+    pub fn grant_vote(
+        &mut self,
+        term: u64,
+        candidate_id: &str,
+        candidate_last_log_term: u64,
+        candidate_last_log_index: u64,
+        local_last_log_term: u64,
+        local_last_log_index: u64,
+    ) -> bool {
+        if term < self.term { return false; }
+        if term > self.term { self.observe_higher_term(term); }
+        let candidate_up_to_date = candidate_last_log_term > local_last_log_term
+            || (candidate_last_log_term == local_last_log_term && candidate_last_log_index >= local_last_log_index);
+        let vote_available = self.voted_for.as_deref().is_none_or(|voted| voted == candidate_id);
+        if candidate_up_to_date && vote_available {
+            self.voted_for = Some(candidate_id.to_owned());
+            self.role = Role::Follower;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn observe_higher_term(&mut self, term: u64) {
         if term > self.term {
             self.term = term;
             self.voted_for = None;
             self.role = Role::Follower;
-            self.votes = 0;
+            self.votes.clear();
         }
     }
+
     pub fn role(&self) -> Role { self.role }
     pub fn term(&self) -> u64 { self.term }
     pub fn committed_index(&self) -> u64 { self.committed_index }
@@ -143,7 +183,8 @@ mod tests {
     fn temp_path() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("orbit-wal-{}-{}.wal", std::process::id(), std::thread::current().name().unwrap_or("test")))
     }
-    #[test] fn wal_recovers_records_and_truncates_torn_tail() {
+    #[test]
+    fn wal_recovers_records_and_truncates_torn_tail() {
         let path = temp_path();
         let _ = std::fs::remove_file(&path);
         {
@@ -156,11 +197,21 @@ mod tests {
         assert_eq!(wal.records()[0].payload, b"create workload");
         std::fs::remove_file(path).expect("remove WAL");
     }
-    #[test] fn election_requires_a_majority() {
-        let mut node = RaftNode::new("node-a", 3).expect("node");
+    #[test]
+    fn election_requires_quorum_and_ignores_duplicate_vote_messages() {
+        let mut node = RaftNode::new("node-a", 5).expect("node");
         let term = node.start_election();
-        assert!(!node.record_vote(term, true));
-        assert!(node.record_vote(term, true));
+        assert!(!node.record_vote("node-b", term, true));
+        assert!(!node.record_vote("node-b", term, true));
+        assert!(!node.record_vote("node-b", term, true));
+        assert!(node.record_vote("node-c", term, true));
         assert_eq!(node.role(), Role::Leader);
+    }
+    #[test]
+    fn a_voter_never_grants_two_candidates_in_one_term() {
+        let mut voter = RaftNode::new("node-voter", 3).expect("node");
+        assert!(voter.grant_vote(1, "candidate-a", 2, 4, 1, 7));
+        assert!(!voter.grant_vote(1, "candidate-b", 3, 8, 1, 7));
+        assert!(voter.grant_vote(2, "candidate-b", 3, 8, 1, 7));
     }
 }
