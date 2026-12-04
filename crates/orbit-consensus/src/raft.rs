@@ -664,7 +664,7 @@ impl RaftEngine {
         }
         if response.success {
             let current = self.match_index.get(peer).copied().unwrap_or(0);
-            let matched = current.max(response.match_index);
+            let matched = current.max(response.match_index.min(self.last_log_index()));
             self.match_index.insert(peer.to_owned(), matched);
             self.next_index.insert(peer.to_owned(), matched.saturating_add(1));
             self.advance_commit_index()
