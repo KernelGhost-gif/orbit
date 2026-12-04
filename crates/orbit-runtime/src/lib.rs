@@ -6,7 +6,7 @@ use orbit_filesystem::{
     pivot_root_and_detach,
 };
 use orbit_namespaces::{write_user_namespace_maps, REQUIRED_NAMESPACE_FLAGS};
-use orbit_network::attach_container_veth;
+use orbit_network::{attach_container_veth, NetlinkRoute};
 use std::ffi::{c_void, CString, OsString};
 use std::fs;
 use std::io::{self, Write};
@@ -781,6 +781,11 @@ fn init_process(
                 libc::kill(child_pid, libc::SIGKILL);
             }
             let _ = waitpid_blocking(child_pid);
+            if let Some(network) = network.as_ref() {
+                if let Ok(route) = NetlinkRoute::open() {
+                    let _ = route.delete_link(&network.host_ifname);
+                }
+            }
             FORWARD_TARGET.store(0, Ordering::Release);
             return Err(error);
         }
@@ -788,6 +793,10 @@ fn init_process(
 
     let status_code = wait_for_container(child_pid)?;
     FORWARD_TARGET.store(0, Ordering::Release);
+    if let Some(network) = network.as_ref() {
+        let route = NetlinkRoute::open().map_err(io::Error::other)?;
+        route.delete_link(&network.host_ifname).map_err(io::Error::other)?;
+    }
     drop(stack);
     let cgroup_path = cgroup.path().to_path_buf();
     let kill_path = cgroup.path().join("cgroup.kill");
