@@ -138,8 +138,16 @@ async fn heartbeat_loop(
         memory_bytes: memory_total,
         disk_bytes: disk_total,
     };
-    let mut client = connect_control_plane(&control_plane).await?;
-    let (mut fencing_term, mut fencing_index) = register(&mut client, registration.clone()).await?;
+    let (mut client, (mut fencing_term, mut fencing_index)) = loop {
+        match connect_control_plane(&control_plane).await {
+            Ok(mut client) => match register(&mut client, registration.clone()).await {
+                Ok(token) => break (client, token),
+                Err(error) => eprintln!("initial registration failed: {error}; retrying"),
+            },
+            Err(error) => eprintln!("control plane unavailable: {error}; retrying"),
+        }
+        sleep(Duration::from_secs(2)).await;
+    };
     println!(
         "agent {node_id} registered at {agent_address} with fencing epoch {fencing_term}:{fencing_index}"
     );
@@ -174,13 +182,16 @@ async fn heartbeat_loop(
             }
             Err(error) => {
                 eprintln!("heartbeat failed: {error}; attempting a fresh registration");
-                client = connect_control_plane(&control_plane).await?;
-                match register(&mut client, registration.clone()).await {
-                    Ok(token) => {
-                        fencing_term = token.0;
-                        fencing_index = token.1;
-                    }
-                    Err(register_error) => eprintln!("re-registration failed: {register_error}"),
+                match connect_control_plane(&control_plane).await {
+                    Ok(mut new_client) => match register(&mut new_client, registration.clone()).await {
+                        Ok(token) => {
+                            client = new_client;
+                            fencing_term = token.0;
+                            fencing_index = token.1;
+                        }
+                        Err(register_error) => eprintln!("re-registration failed: {register_error}"),
+                    },
+                    Err(connect_error) => eprintln!("control plane reconnect failed: {connect_error}"),
                 }
             }
         }
