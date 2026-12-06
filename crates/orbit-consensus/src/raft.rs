@@ -1188,7 +1188,7 @@ mod tests {
         let response = b.handle_append_entries(&request, 1100).expect("b append");
         assert!(a.record_append_response("b", &response).expect("commit with majority"));
         assert_eq!(a.commit_index(), index);
-        assert_eq!(b.commit_index(), index);
+        assert_eq!(b.commit_index(), index - 1, "follower only knows the previous commit until the next heartbeat");
         assert_eq!(a.last_applied(), index);
         let applied = a.drain_applied();
         assert_eq!(applied.iter().map(|entry| entry.index).collect::<Vec<_>>(), vec![1, 2]);
@@ -1198,6 +1198,7 @@ mod tests {
         assert_eq!(read.commit_index, index);
         let heartbeat = a.heartbeat_for("b").expect("ReadIndex heartbeat");
         let heartbeat_response = b.handle_append_entries(&heartbeat, 1200).expect("B confirms heartbeat");
+        assert_eq!(b.commit_index(), index, "follower applies the new commit index after heartbeat");
         assert_eq!(
             a.confirm_read_index("b", 77, heartbeat_response.term, heartbeat_response.success).expect("quorum ACK"),
             Some(index),
