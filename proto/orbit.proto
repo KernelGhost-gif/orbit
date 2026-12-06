@@ -31,7 +31,7 @@ message VoteReply { uint64 term = 1; bool vote_granted = 2; }
 message LogEntry { uint64 term = 1; uint64 index = 2; bytes command = 3; uint32 crc32 = 4; }
 message AppendEntriesRequest { uint64 term = 1; string leader_id = 2; uint64 previous_log_index = 3; uint64 previous_log_term = 4; repeated LogEntry entries = 5; uint64 leader_commit = 6; }
 message AppendEntriesReply { uint64 term = 1; bool success = 2; uint64 match_index = 3; uint64 conflict_index = 4; optional uint64 conflict_term = 5; }
-message SnapshotChunk { uint64 term = 1; uint64 last_included_index = 2; uint64 last_included_term = 3; uint64 offset = 4; bytes data = 5; bool done = 6; uint64 total_length = 7; uint32 checksum = 8; }
+message SnapshotChunk { uint64 term = 1; uint64 last_included_index = 2; uint64 last_included_term = 3; uint64 offset = 4; bytes data = 5; bool done = 6; uint64 total_length = 7; uint32 checksum = 8; string leader_id = 9; }
 message SnapshotReply { uint64 term = 1; bool accepted = 2; uint64 next_offset = 3; }
 message ReadIndexRequest { uint64 minimum_index = 1; uint64 context = 2; }
 message ReadIndexReply { uint64 term = 1; uint64 read_index = 2; bool linearizable = 3; }
