@@ -12,7 +12,6 @@ use orbit_consensus::{
     RequestVoteRequest,
 };
 use orbit_core::FencingToken;
-use prost::Message as ProstMessage;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -94,12 +93,35 @@ impl WorkloadRecord {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+struct ObservedRecord {
+    node_id: String,
+    workload_id: String,
+    phase: String,
+    fencing_term: u64,
+    fencing_index: u64,
+    detail: String,
+}
+
+impl From<proto::AgentEvent> for ObservedRecord {
+    fn from(event: proto::AgentEvent) -> Self {
+        Self {
+            node_id: event.node_id,
+            workload_id: event.workload_id,
+            phase: event.phase,
+            fencing_term: event.fencing_term,
+            fencing_index: event.fencing_index,
+            detail: event.detail,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 enum StateCommand {
     RegisterNode(NodeRecord),
     Heartbeat(NodeRecord),
     UpsertDeployment(WorkloadRecord),
     DeleteDeployment(String),
-    Observe(proto::AgentEvent),
+    Observe(ObservedRecord),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -125,7 +147,14 @@ impl ClusterStore {
             StateCommand::Observe(event) => {
                 self.observations.insert(
                     format!("{}:{}", event.node_id, event.workload_id),
-                    event,
+                    proto::AgentEvent {
+                        node_id: event.node_id,
+                        workload_id: event.workload_id,
+                        phase: event.phase,
+                        fencing_term: event.fencing_term,
+                        fencing_index: event.fencing_index,
+                        detail: event.detail,
+                    },
                 );
             }
         }
@@ -593,7 +622,7 @@ impl proto::control_plane_server::ControlPlane for ControlPlaneRpc {
                 };
                 if received < current { continue; }
                 let failed = event.phase.eq_ignore_ascii_case("failed");
-                if state.persist(StateCommand::Observe(event.clone())).is_err() {
+                if state.persist(StateCommand::Observe(ObservedRecord::from(event.clone()))).is_err() {
                     continue;
                 }
                 if failed {
