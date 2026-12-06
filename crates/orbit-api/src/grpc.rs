@@ -1093,10 +1093,20 @@ impl proto::deployment_service_server::DeploymentService for DeploymentRpc {
         &self,
         request: Request<proto::GetDeploymentRequest>,
     ) -> Result<Response<proto::DeploymentReply>, Status> {
-        let id = request.into_inner().workload_id;
-        validate_name(&id, "workload ID")?;
-        let revision = self.state.read_index(0).await?;
-        Ok(Response::new(Self::reply(revision, self.state.deployment(&id)?, String::new())))
+        let request = request.into_inner();
+        validate_name(&request.workload_id, "workload ID")?;
+        let revision = if request.linearizable {
+            self.state.read_index(0).await?
+        } else {
+            self.state.store.lock()
+                .map_err(|_| Status::internal("cluster store mutex poisoned"))?
+                .revision
+        };
+        Ok(Response::new(Self::reply(
+            revision,
+            self.state.deployment(&request.workload_id)?,
+            String::new(),
+        )))
     }
 
     async fn list_deployments(
