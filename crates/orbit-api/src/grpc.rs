@@ -193,6 +193,9 @@ impl ApiState {
     pub fn open(state_dir: &Path) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         fs::create_dir_all(state_dir)?;
         let node_id = std::env::var("ORBIT_NODE_ID").unwrap_or_else(|_| "orbit-control".to_owned());
+        let random_seed = node_id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            hash.wrapping_mul(0x100_0000_01b3).wrapping_add(u64::from(byte))
+        }).max(1);
         let mut peers = BTreeMap::new();
         if let Ok(raw) = std::env::var("ORBIT_RAFT_PEERS") {
             for item in raw.split(',').filter(|item| !item.is_empty()) {
@@ -213,7 +216,7 @@ impl ApiState {
             election_timeout_min_ms: 250,
             election_timeout_max_ms: 550,
             heartbeat_interval_ms: 50,
-            random_seed: 0x0b17_cafe,
+            random_seed,
         };
         let now = unix_time_ms();
         let mut raft = RaftEngine::open(config, state_dir, now)?;
@@ -418,6 +421,7 @@ impl ApiState {
                 raft.create_snapshot(last_applied, state)
                     .map_err(|error| Status::internal(format!("persist applied snapshot: {error}")))?;
             }
+            let _ = raft.drain_applied();
             (raft.state_machine().to_vec(), raft.commit_index(), snapshot_index, last_applied)
         };
         let _ = snapshot_index;
@@ -870,12 +874,12 @@ impl proto::control_plane_server::ControlPlane for ControlPlaneRpc {
         if self.state.node(&request.node_id)?.is_none() {
             return Err(Status::not_found("node is not registered"));
         }
+        let mut updates = self.state.desired_updates.subscribe();
         let initial = {
             let store = self.state.store.lock()
                 .map_err(|_| Status::internal("cluster store mutex poisoned"))?;
             store.desired_state()
         };
-        let mut updates = self.state.desired_updates.subscribe();
         let (sender, receiver) = mpsc::channel(16);
         sender.send(Ok(initial)).await
             .map_err(|_| Status::unavailable("desired-state subscriber closed"))?;
