@@ -2,7 +2,7 @@
 
 ## Current implementation boundary
 
-ORBIT is an experimental Linux-native runtime and orchestration research project. The repository contains independently testable primitives, not a production replacement for Docker or Kubernetes. This release does not claim successful container creation, multi-host scheduling, full Raft safety, VXLAN operation, or persistent-volume failover.
+ORBIT is an experimental Linux-native runtime and orchestration research project, not a production replacement for Docker or Kubernetes. CI now verifies the OCI container launch path, bridge/veth networking, service DNS and port forwarding, and the persistent Raft replication/read/snapshot engine. This does not establish multi-host VXLAN routing, remote Raft transport, production orchestration, or persistent-volume failover.
 
 ## Process and trust boundaries
 
