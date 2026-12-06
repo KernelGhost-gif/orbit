@@ -160,8 +160,10 @@ fn recover(file: &mut File) -> Result<Vec<WalRecord>, WalError> {
             break;
         }
         if crc32fast::hash(&payload) != checksum { return Err(WalError::Checksum(offset)); }
-        if let Some(last) = records.last() {
-            if index <= last.index || term < last.term { return Err(WalError::Sequence); }
+        if let Some(last) = records.last()
+            && (index <= last.index || term < last.term)
+        {
+            return Err(WalError::Sequence);
         }
         records.push(WalRecord { term, index, payload });
     }
