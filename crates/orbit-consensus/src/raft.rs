@@ -63,7 +63,7 @@ impl RaftConfig {
         if members.len() != self.peers.len() {
             return Err(RaftError::InvalidConfig("duplicate peer ID".to_owned()));
         }
-        if (self.peers.len() + 1) % 2 == 0 {
+        if (self.peers.len() + 1).is_multiple_of(2) {
             return Err(RaftError::InvalidConfig("voting membership must be odd".to_owned()));
         }
         if self.election_timeout_min_ms == 0
@@ -298,6 +298,14 @@ impl RaftEngine {
 
     pub fn commit_index(&self) -> u64 {
         self.commit_index
+    }
+
+    pub fn quorum_size(&self) -> usize {
+        self.config.quorum()
+    }
+
+    pub fn member_count(&self) -> usize {
+        self.config.members()
     }
 
     pub fn last_applied(&self) -> u64 {
@@ -657,6 +665,20 @@ impl RaftEngine {
             conflict_index: 0,
             conflict_term: None,
         })
+    }
+
+    pub fn record_snapshot_response(&mut self, peer: &str, match_index: u64) -> Result<bool, RaftError> {
+        self.ensure_peer(peer)?;
+        if self.role != RaftRole::Leader {
+            return Ok(false);
+        }
+        let matched = match_index.min(self.snapshot.last_included_index);
+        let previous = self.match_index.get(peer).copied().unwrap_or(0);
+        if matched > previous {
+            self.match_index.insert(peer.to_owned(), matched);
+            self.next_index.insert(peer.to_owned(), matched.saturating_add(1));
+        }
+        self.advance_commit_index()
     }
 
     pub fn record_append_response(
