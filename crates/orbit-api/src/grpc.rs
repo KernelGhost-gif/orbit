@@ -1104,6 +1104,92 @@ impl AgentRpc {
         })
     }
 
+    async fn terminate_all(&self) {
+        let mut children = self.children.lock().await;
+        for child in children.values_mut() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        children.clear();
+    }
+
+    pub fn start_lease_monitor(&self) {
+        let children = self.children.clone();
+        let lease = self.lease.clone();
+        tokio::spawn(async move {
+            let mut timer = tokio::time::interval(Duration::from_millis(250));
+            loop {
+                timer.tick().await;
+                let expired = {
+                    let mut state = lease.lock().await;
+                    let expired = !state.fenced
+                        && state.expires_at.is_some_and(|deadline| deadline <= Instant::now());
+                    if expired {
+                        state.fenced = true;
+                        state.expires_at = None;
+                    }
+                    expired
+                };
+                if expired {
+                    let mut active = children.lock().await;
+                    for child in active.values_mut() {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                    }
+                    active.clear();
+                }
+            }
+        });
+    }
+
+    async fn renew_lease(
+        &self,
+        renewal: proto::AgentLeaseRenewal,
+    ) -> Result<proto::AgentLeaseReply, Status> {
+        validate_name(&renewal.node_id, "node ID")?;
+        if renewal.node_id != self.node_id {
+            return Err(Status::failed_precondition("lease renewal targets a different node"));
+        }
+        let received = FencingToken {
+            term: renewal.fencing_term,
+            index: renewal.fencing_index,
+        };
+        if received.term == 0 || received.index == 0 {
+            return Err(Status::invalid_argument("lease requires a committed non-zero fencing epoch"));
+        }
+        let duration = Duration::from_millis(u64::from(renewal.lease_duration_ms).clamp(1_000, 60_000));
+        let now = Instant::now();
+        let mut lease = self.lease.lock().await;
+        let current = lease.fencing;
+        let expired = lease.fenced || lease.expires_at.is_some_and(|deadline| deadline <= now);
+        if current.is_some_and(|value| received < value) {
+            return Err(Status::failed_precondition("lease renewal carries a stale fencing epoch"));
+        }
+        if expired && current.is_some_and(|value| received <= value) {
+            return Err(Status::failed_precondition("expired lease requires a newer fencing epoch"));
+        }
+        let term_changed = current.is_some_and(|value| received.term > value.term);
+        if expired || term_changed {
+            lease.fenced = true;
+            lease.expires_at = None;
+            drop(lease);
+            // Keep the child map locked while all stale processes are killed and
+            // reaped. No new command can start before the new term is installed.
+            self.terminate_all().await;
+            lease = self.lease.lock().await;
+        }
+        lease.fencing = Some(received);
+        lease.expires_at = Some(Instant::now() + duration);
+        lease.fenced = false;
+        Ok(proto::AgentLeaseReply {
+            accepted: true,
+            fencing_term: received.term,
+            fencing_index: received.index,
+            lease_expires_unix_ms: unix_time_ms().saturating_add(duration.as_millis().min(u64::MAX as u128) as u64),
+            reason: String::new(),
+        })
+    }
+
     async fn terminate(&self, workload_id: &str) -> Result<(), Status> {
         if let Some(mut child) = self.children.lock().await.remove(workload_id) {
             child.kill().await.map_err(|error| Status::internal(format!("kill workload: {error}")))?;
