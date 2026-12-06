@@ -838,17 +838,20 @@ where
         loop {
             match lines.next_line().await {
                 Ok(Some(line)) => {
+                    let timestamp = unix_time_ms();
+                    let line = format!("[{stream_name}] {line}").into_bytes();
                     let _ = logs.send(proto::LogEntry {
                         term: 0,
-                        index: unix_time_ms(),
-                        command: format!("[{stream_name}] {line}").into_bytes(),
-                        crc32: 0,
+                        index: timestamp,
+                        command: line.clone(),
+                        crc32: crc32fast::hash(&line),
+                        workload_id: workload_id.clone(),
+                        timestamp_unix_ms: timestamp,
                     });
                 }
                 Ok(None) | Err(_) => break,
             }
         }
-        let _ = workload_id;
     });
 }
 
@@ -910,7 +913,7 @@ impl proto::agent_server::Agent for AgentRpc {
         tokio::spawn(async move {
             loop {
                 match logs.recv().await {
-                    Ok(entry) if entry.index >= request.since_unix_ms => {
+                    Ok(entry) if entry.workload_id == workload_id && entry.timestamp_unix_ms >= request.since_unix_ms => {
                         if sender.send(Ok(entry)).await.is_err() { break; }
                     }
                     Ok(_) => continue,
@@ -918,7 +921,6 @@ impl proto::agent_server::Agent for AgentRpc {
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
-            let _ = workload_id;
         });
         Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
     }
