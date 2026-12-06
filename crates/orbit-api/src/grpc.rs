@@ -852,6 +852,7 @@ impl proto::control_plane_server::ControlPlane for ControlPlaneRpc {
             accepted: true,
             fencing_term: committed.term,
             reason: String::new(),
+            fencing_index: committed.index,
         }))
     }
 
@@ -1488,6 +1489,19 @@ impl proto::telemetry_server::Telemetry for TelemetryRpc {
         });
         Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
     }
+}
+
+pub async fn serve_agent_grpc(
+    address: std::net::SocketAddr,
+    state_path: &Path,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let agent = AgentRpc::open(state_path)?;
+    agent.start_lease_monitor();
+    tonic::transport::Server::builder()
+        .add_service(proto::agent_server::AgentServer::new(agent))
+        .serve(address)
+        .await?;
+    Ok(())
 }
 
 pub async fn serve_grpc(
