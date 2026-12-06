@@ -35,7 +35,7 @@ orbit-network issues raw NETLINK_ROUTE operations for bridge, veth, link state/m
 
 The WAL frame is magic[4] | term[u64 LE] | index[u64 LE] | length[u32 LE] | crc32[u32 LE] | payload. Each append writes the frame and calls sync_data. Recovery truncates incomplete tail headers/payloads and rejects a complete record with a bad CRC or non-monotonic sequence.
 
-The included RaftNode models a small election transition only. It is not a complete Raft implementation: AppendEntries replication, conflict backtracking, PreVote quorum rules, commit advancement, snapshots, membership changes, and ReadIndex are not implemented. The protobuf contract records the planned service surface but is not generated into a running gRPC server.
+orbit-consensus now provides persistent PreVote and RequestVote transitions, AppendEntries replication, conflict-term/first-index backtracking, current-term majority commit, an exactly-once drainable committed-entry apply queue, linearizable ReadIndex after current-term commit and heartbeat quorum, checksummed atomic hard state, chunked InstallSnapshot, atomic snapshots, WAL suffix truncation/prefix compaction, and committed `(term,index)` fencing epochs. Membership is fixed to an odd voter set; dynamic membership and a remote transport are not implemented. CI runs 50 deterministic three-node fault seeds, interrupted WAL replacement, single-node SIGKILL recovery, and a real three-node leader-process SIGKILL followed by B/C re-election. The protobuf contract is still not generated into a running gRPC server.
 
 ## Scheduling and reconciliation
 
