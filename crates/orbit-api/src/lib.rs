@@ -3,7 +3,7 @@ pub mod proto {
     tonic::include_proto!("orbit.v1");
 }
 pub mod grpc;
-pub use grpc::{serve_grpc, AgentRpc, ApiState, ConsensusRpc, ControlPlaneRpc, DeploymentRpc, TelemetryRpc};
+pub use grpc::{serve_agent_grpc, serve_grpc, AgentRpc, ApiState, ConsensusRpc, ControlPlaneRpc, DeploymentRpc, TelemetryRpc};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::header::CONTENT_TYPE;
