@@ -37,7 +37,7 @@ message SnapshotReply { uint64 term = 1; bool accepted = 2; uint64 next_offset =
 message ReadIndexRequest { uint64 minimum_index = 1; uint64 context = 2; }
 message ReadIndexReply { uint64 term = 1; uint64 read_index = 2; bool linearizable = 3; }
 message NodeRegistration { string node_id = 1; string address = 2; string architecture = 3; uint32 cpu_count = 4; uint64 memory_bytes = 5; uint64 disk_bytes = 6; }
-message RegistrationReply { bool accepted = 1; uint64 fencing_term = 2; string reason = 3; }
+message RegistrationReply { bool accepted = 1; uint64 fencing_term = 2; string reason = 3; uint64 fencing_index = 4; }
 message NodeHeartbeat { string node_id = 1; uint64 sequence = 2; uint64 fencing_term = 3; uint64 fencing_index = 4; uint64 cpu_used_millis = 5; uint64 memory_used_bytes = 6; uint64 disk_used_bytes = 7; bool healthy = 8; }
 message HeartbeatReply { bool accepted = 1; uint64 control_plane_revision = 2; uint64 fencing_term = 3; uint64 fencing_index = 4; string reason = 5; }
 message AgentStreamRequest { string node_id = 1; uint64 last_seen_revision = 2; }
