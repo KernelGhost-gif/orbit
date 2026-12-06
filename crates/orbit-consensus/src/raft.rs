@@ -300,6 +300,14 @@ impl RaftEngine {
         self.commit_index
     }
 
+    pub fn quorum_size(&self) -> usize {
+        self.config.quorum()
+    }
+
+    pub fn member_count(&self) -> usize {
+        self.config.members()
+    }
+
     pub fn last_applied(&self) -> u64 {
         self.last_applied
     }
