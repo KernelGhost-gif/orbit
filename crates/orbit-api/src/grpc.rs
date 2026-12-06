@@ -1561,6 +1561,7 @@ pub async fn serve_grpc(
 #[cfg(test)]
 mod agent_lease_tests {
     use super::*;
+    use std::path::PathBuf;
     use std::time::UNIX_EPOCH;
 
     fn temporary_state(name: &str) -> PathBuf {
