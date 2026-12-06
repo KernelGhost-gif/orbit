@@ -4,7 +4,7 @@
 
 > **Status: experimental foundation. Not a Docker or Kubernetes replacement yet.**
 >
-> The repository contains 13 Rust crates and a React + TypeScript dashboard scaffold. The implemented pieces are independently testable kernel and distributed-systems primitives. The full runtime, complete Raft protocol, network overlay, and multi-node reconciler are not yet integrated. Do not run untrusted production workloads on this build.
+> The repository contains 13 Rust crates and a React + TypeScript dashboard scaffold. Verified vertical slices now include OCI container launch, Linux bridge/veth networking, service DNS/port-forwarding primitives, and a persistent Raft state machine. The production gRPC control plane, remote multi-node transport, full reconciler, persistent volumes, workload migration, and live dashboard telemetry are not yet integrated. Do not run untrusted production workloads on this build.
 
 ## Design goals
 
@@ -24,15 +24,15 @@
 | orbit-namespaces | Linux namespace flag composition and uid/gid mapping |
 | orbit-cgroups | cgroup v2 CPU, memory, swap and PID limit writer |
 | orbit-filesystem | private mount propagation, OverlayFS mount preconditions, proc/sys helpers and pivot_root |
-| orbit-image | safe archive path normalization and OCI whiteout classification |
-| orbit-runtime | architecture-gated seccomp filter, capability reduction, FD closure and child reaping |
-| orbit-network | Netlink frame/ACK primitives and IPv4 IPAM |
-| orbit-consensus | CRC32 WAL with fsync and torn-tail recovery; election-state foundation |
+| orbit-image | Docker Hub OCI manifest/layer pull, digest checks, whiteouts, staged extraction and symlink-escape rejection |
+| orbit-runtime | single-threaded re-exec supervisor, namespace/cgroup handshake, OverlayFS/pivot_root, seccomp, capability reduction and PID 1 reaping |
+| orbit-network | raw NETLINK_ROUTE bridge/veth/address/route/VXLAN operations, IPAM, service DNS and TCP/UDP forwarding |
+| orbit-consensus | PreVote/election, AppendEntries replication, conflict backtracking, majority commit/apply, ReadIndex, atomic snapshots, WAL compaction and fencing epochs |
 | orbit-scheduler | resource-feasibility checks, weighted placement and anti-affinity |
 | orbit-agent | SQLite WAL metadata and persistent stale-fence rejection |
 | orbit-control-plane | deterministic desired/observed reconciliation actions |
 | orbit-api | health/metrics endpoints and WebSocket heartbeat transport |
-| orbit-cli | orbit validate, orbit wal-check, and orbit doctor |
+| orbit-cli | orbit run, orbit validate, orbit wal-check, and orbit doctor |
 
 Supporting directories contain the protobuf service contract, React dashboard, integration tests, fault-injection harness, benchmark programs, architecture records, threat model, and CI workflow.
 
@@ -44,7 +44,7 @@ Run an OCI image using the integrated runtime:
 
     sudo ORBIT_CGROUP_ROOT=/sys/fs/cgroup cargo run -p orbit-cli -- run --cpu 1 --memory 256M --pids 128 alpine:latest -- /bin/sh
 
-The command pulls the platform-matched Alpine manifest from Docker Hub, validates layer digests and archive paths, installs the rootfs cache, starts a fresh `orbit` re-exec helper, creates the namespace child, installs UID/GID maps and cgroup limits before release, and launches the command under the container PID 1 supervisor. Hosts using systemd delegation should set `ORBIT_CGROUP_ROOT` to a delegated cgroup v2 subtree with the requested controllers enabled. The privileged integration gate is required before treating this launch path as certified.
+The command pulls the platform-matched Alpine manifest from Docker Hub, validates layer digests and archive paths, installs the rootfs cache, starts a fresh `orbit` re-exec helper, creates the namespace child, installs UID/GID maps and cgroup limits before release, and launches the command under the container PID 1 supervisor. Hosts using systemd delegation should set `ORBIT_CGROUP_ROOT` to a delegated cgroup v2 subtree with the requested controllers enabled. The privileged Alpine kernel gate is part of CI and must be green for the exact commit; that gate is not a production security certification.
 
     cargo fmt --all
     cargo clippy --workspace --all-targets -- -D warnings
@@ -72,13 +72,13 @@ Run the torn-tail fault test:
 
 Read docs/architecture.md, docs/threat-model.md, docs/protocol.md, and docs/release-readiness.md before running privileged code.
 
-The seccomp filter is a deny-list baseline, not a complete allow-list. The image crate does not yet extract untrusted OCI layers; lexical normalization alone is not symlink-safe extraction. The networking crate does not configure veth, bridge, VXLAN, DNS, or forwarding. The Raft component is not a complete Raft implementation and provides no quorum replication or linearizable read guarantee.
+The seccomp filter is a deny-list baseline, not a complete allow-list. OCI extraction is staged and path/symlink checked, but is not an openat2-based defense against a concurrent local attacker. Gate 2 verifies bridge/veth networking, DNS A/AAAA behavior and TCP/UDP forwarding; cross-node VXLAN routing has not been validated. The Raft engine has fixed odd membership and verified quorum replication/ReadIndex/snapshot recovery, but no remote Raft transport or dynamic membership service is wired into the control plane.
 
 ## Verification
 
 GitHub Actions checks formatting, Clippy with warnings denied, workspace tests, dashboard TypeScript, source-level safety invariants, and architecture builds for x86_64-musl and native AArch64 GNU/Linux. The active CI run is the authority for a given commit; a source edit after a run requires a new run.
 
-The CI matrix is not a privileged integration environment. No claim is made that the Alpine container gate, three-node failure recovery, container escape probes, or Jepsen-style partition suite currently pass. Benchmarks report local primitive latency only and must be accompanied by host metadata before being used as performance claims.
+The CI matrix includes privileged Linux jobs for the Alpine runtime and two-container networking gates, plus deterministic Raft fault simulation and a real three-node leader-process SIGKILL/re-election test. These are subsystem gates, not a complete container-escape certification or a Jepsen test of a remote deployed cluster. Benchmarks report local primitive latency only and must be accompanied by host metadata before being used as performance claims.
 
 ## License
 
