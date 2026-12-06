@@ -11,7 +11,6 @@ use thiserror::Error;
 const HARD_STATE_MAGIC: [u8; 4] = *b"ORBH";
 const SNAPSHOT_MAGIC: [u8; 8] = *b"ORBSNP01";
 const MAX_SNAPSHOT_BYTES: usize = 128 * 1024 * 1024;
-const DEFAULT_APPEND_BATCH: usize = 128;
 
 #[derive(Debug, Error)]
 pub enum RaftError {
@@ -1169,8 +1168,8 @@ mod tests {
         let vote_c = c.handle_request_vote(&vote, now).expect("handle vote");
         assert!(a.record_vote_response("b", &vote_b, now).expect("record vote"));
         let _ = a.record_vote_response("c", &vote_c, now).expect("record vote");
-        let req_b = a.append_entries_for("b", DEFAULT_APPEND_BATCH).expect("initial leader no-op");
-        let req_c = a.append_entries_for("c", DEFAULT_APPEND_BATCH).expect("initial leader no-op");
+        let req_b = a.append_entries_for("b", 128).expect("initial leader no-op");
+        let req_c = a.append_entries_for("c", 128).expect("initial leader no-op");
         let response_b = b.handle_append_entries(&req_b, now).expect("replicate leader no-op");
         let response_c = c.handle_append_entries(&req_c, now).expect("replicate leader no-op");
         a.record_append_response("b", &response_b).expect("ack");
@@ -1185,7 +1184,7 @@ mod tests {
         let mut c = RaftEngine::open(config("c", &["a", "b"], 3), &root.join("c"), 0).expect("open c");
         elect_three(&mut a, &mut b, &mut c, 1000);
         let index = a.append_client_command(b"set:key=value".to_vec()).expect("propose");
-        let request = a.append_entries_for("b", DEFAULT_APPEND_BATCH).expect("append to b");
+        let request = a.append_entries_for("b", 128).expect("append to b");
         let response = b.handle_append_entries(&request, 1100).expect("b append");
         assert!(a.record_append_response("b", &response).expect("commit with majority"));
         assert_eq!(a.commit_index(), index);
@@ -1215,7 +1214,7 @@ mod tests {
         let mut c = RaftEngine::open(config("c", &["a", "b"], 3), &root.join("c"), 0).expect("open c");
         elect_three(&mut a, &mut b, &mut c, 1000);
         a.append_client_command(b"one".to_vec()).expect("a one");
-        let req = a.append_entries_for("b", DEFAULT_APPEND_BATCH).expect("request");
+        let req = a.append_entries_for("b", 128).expect("request");
         let first_response = b.handle_append_entries(&req, 1100).expect("b append one");
         a.record_append_response("b", &first_response).expect("record successful replication");
 
@@ -1223,7 +1222,7 @@ mod tests {
         b.wal.append(a.current_term() + 1, 3, b"divergent").expect("append divergent fixture");
         b.log.push(WalRecord { term: a.current_term() + 1, index: 3, payload: b"divergent".to_vec() });
         a.append_client_command(b"canonical".to_vec()).expect("leader canonical suffix");
-        let repair = a.append_entries_for("b", DEFAULT_APPEND_BATCH).expect("backtracked append");
+        let repair = a.append_entries_for("b", 128).expect("backtracked append");
         let repaired = b.handle_append_entries(&repair, 1300).expect("repair follower");
         assert!(repaired.success);
         a.record_append_response("b", &repaired).expect("ack repaired suffix");
@@ -1241,7 +1240,7 @@ mod tests {
         elect_three(&mut leader, &mut follower, &mut spare, 1000);
         for command in [b"alpha".to_vec(), b"beta".to_vec(), b"gamma".to_vec()] {
             let index = leader.append_client_command(command).expect("propose");
-            let request = leader.append_entries_for("b", DEFAULT_APPEND_BATCH).expect("append");
+            let request = leader.append_entries_for("b", 128).expect("append");
             let response = follower.handle_append_entries(&request, 1100 + index).expect("follower append");
             leader.record_append_response("b", &response).expect("ack");
         }
@@ -1273,7 +1272,7 @@ mod tests {
         elect_three(&mut a, &mut b, &mut c, 1000);
         let index = a.append_client_command(b"volume-write".to_vec()).expect("proposal");
         assert!(matches!(a.fencing_epoch(index), Err(RaftError::NotCommitted)));
-        let request = a.append_entries_for("b", DEFAULT_APPEND_BATCH).expect("request");
+        let request = a.append_entries_for("b", 128).expect("request");
         let response = b.handle_append_entries(&request, 1100).expect("append");
         a.record_append_response("b", &response).expect("commit");
         let token = a.fencing_epoch(index).expect("committed fence");
