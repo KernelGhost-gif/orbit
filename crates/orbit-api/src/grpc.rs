@@ -450,6 +450,9 @@ impl ApiState {
                 .map_err(|error| Status::unavailable(format!("ReadIndex unavailable: {error}")))?
         };
         if request.commit_index < minimum {
+            if let Ok(mut raft) = self.raft.lock() {
+                let _ = raft.cancel_read_index(context);
+            }
             return Err(Status::out_of_range("committed revision is below the requested minimum"));
         }
         if self.peers.is_empty() {
@@ -466,7 +469,19 @@ impl ApiState {
                 let raft = self.raft.lock()
                     .map_err(|_| Status::internal("Raft mutex poisoned"))?;
                 raft.heartbeat_for(peer)
-                    .map_err(|error| Status::unavailable(format!("ReadIndex heartbeat: {error}")))?
+            };
+            let heartbeat = match heartbeat {
+                Ok(request) => request,
+                Err(orbit_consensus::RaftError::InvalidSnapshot(_)) => {
+                    self.replicate_round().await;
+                    let raft = self.raft.lock()
+                        .map_err(|_| Status::internal("Raft mutex poisoned"))?;
+                    match raft.heartbeat_for(peer) {
+                        Ok(request) => request,
+                        Err(_) => continue,
+                    }
+                }
+                Err(_) => continue,
             };
             let wire = proto::AppendEntriesRequest {
                 term: heartbeat.term,
@@ -497,8 +512,12 @@ impl ApiState {
                 return Ok(index);
             }
         }
+        if let Ok(mut raft) = self.raft.lock() {
+            let _ = raft.cancel_read_index(context);
+        }
         Err(Status::unavailable("ReadIndex did not receive a same-term majority heartbeat acknowledgement"))
     }
+
 
     async fn persist(&self, mut command: StateCommand) -> Result<FencingToken, Status> {
         let mut payload;
