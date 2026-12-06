@@ -500,7 +500,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             run_async(cluster_status(&server))?;
         }
         Command::Node { command: NodeCommand::Join { node_id, address, server } } => {
-            register_node(&server, node_id, address).await?;
+            run_async(register_node(&server, node_id, address))?;
         }
         Command::Deploy { app, image, replicas, cpu, memory, disk_bytes, server } => {
             run_async(deploy(&server, app, image, replicas, cpu, memory, disk_bytes))?;
