@@ -9,6 +9,20 @@ axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+crc32fast.workspace = true
+prost.workspace = true
+tokio-stream.workspace = true
+futures-util.workspace = true
+libc.workspace = true
+orbit-core = { path = "../orbit-core" }
+orbit-consensus = { path = "../orbit-consensus" }
+orbit-agent = { path = "../orbit-agent" }
+
+[build-dependencies]
+tonic-prost-build = "0.14.9"
+protoc-bin-vendored = "3.3.0"
 
 [lints]
 workspace = true

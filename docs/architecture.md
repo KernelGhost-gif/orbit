@@ -2,15 +2,16 @@
 
 ## Current implementation boundary
 
-ORBIT is an experimental Linux-native runtime and orchestration research project, not a production replacement for Docker or Kubernetes. CI now verifies the OCI container launch path, bridge/veth networking, service DNS and port forwarding, and the persistent Raft replication/read/snapshot engine. This does not establish multi-host VXLAN routing, remote Raft transport, production orchestration, or persistent-volume failover.
+ORBIT is an experimental Linux-native runtime and orchestration research project, not a production replacement for Docker or Kubernetes. CI verifies the OCI container launch path, bridge/veth networking, service DNS and port forwarding, persistent Raft replication/read/snapshot recovery, generated tonic services, fixed-membership remote peer transport, agent lease/fencing, and three-process leader failover. This does not establish dynamic Raft membership, workload scheduling/failover, multi-host VXLAN traffic, persistent-volume fencing, or a complete malicious-workload escape boundary.
 
 ## Process and trust boundaries
 
-The intended runtime has three process roles:
+The verified process split has four roles:
 
-1. The unprivileged API/control plane accepts declarative workload state and emits versioned commands.
-2. A privileged node supervisor performs kernel operations. Tokio worker threads must never call fork and then run Rust code in the child.
-3. A single-threaded re-exec helper starts as a fresh executable image and performs namespace, mount, cgroup, capability and seccomp setup before execve of the workload.
+1. The unprivileged API/control-plane process exposes HTTP and generated tonic Consensus, ControlPlane, DeploymentService and Telemetry services. Configured Raft peers communicate through the tonic Consensus client.
+2. A standalone node-agent process exposes the Agent gRPC service, registers its advertised endpoint, and renews a bounded lease using resource-sampled heartbeats.
+3. Agent command handling owns child processes, persists fencing epochs in SQLite, and kills/reaps workloads when the lease expires or the control-plane term advances.
+4. A single-threaded re-exec helper starts as a fresh executable image and performs namespace, mount, cgroup, capability and seccomp setup before execve of the workload.
 
 The re-exec design is required because allocator, libc and runtime locks may be held by other threads at fork time. The CLI uses safe process spawning to re-exec its own executable into the hidden `__orbit-init` entry point. That fresh single-threaded helper calls `clone(2)` with the required namespaces, receives a child READY notification, writes setgroups/uid_map/gid_map, attaches the stopped child to a cgroup v2 leaf, and sends GO over a separate pipe. The child does not continue until the parent has completed those operations. The helper owns signal forwarding and waitpid reaping; the namespace init process reaps workload descendants.
 
@@ -35,16 +36,16 @@ orbit-network issues raw NETLINK_ROUTE operations for bridge, veth, link state/m
 
 The WAL frame is magic[4] | term[u64 LE] | index[u64 LE] | length[u32 LE] | crc32[u32 LE] | payload. Each append writes the frame and calls sync_data. Recovery truncates incomplete tail headers/payloads and rejects a complete record with a bad CRC or non-monotonic sequence.
 
-orbit-consensus now provides persistent PreVote and RequestVote transitions, AppendEntries replication, conflict-term/first-index backtracking, current-term majority commit, an exactly-once drainable committed-entry apply queue, linearizable ReadIndex after current-term commit and heartbeat quorum, checksummed atomic hard state, chunked InstallSnapshot, atomic snapshots, WAL suffix truncation/prefix compaction, and committed `(term,index)` fencing epochs. Membership is fixed to an odd voter set; dynamic membership and a remote transport are not implemented. CI runs 50 deterministic three-node fault seeds, interrupted WAL replacement, single-node SIGKILL recovery, and a real three-node leader-process SIGKILL followed by B/C re-election. The protobuf contract is still not generated into a running gRPC server.
+orbit-consensus provides persistent PreVote and RequestVote transitions, AppendEntries replication, conflict-term/first-index backtracking, current-term majority commit, a drainable committed-entry apply queue, ReadIndex after same-term heartbeat quorum, checksummed hard state, chunked InstallSnapshot, atomic snapshots, WAL compaction, and committed `(term,index)` fencing epochs. orbit-api runs the generated tonic Consensus service and drives configured peer channels for elections, replication, snapshots and ReadIndex. Membership is fixed to an odd voter set supplied through `ORBIT_RAFT_PEERS`; there is no dynamic joint-consensus membership change. State-changing node and deployment RPCs are acknowledged only after a majority commit. CI runs the 50-seed deterministic fault harness, WAL and leader SIGKILL recovery, and a real three-process API test that kills the leader and verifies B/C re-election and committed-state convergence.
 
 ## Scheduling and reconciliation
 
-The scheduler filters unhealthy or infeasible nodes, applies anti-affinity keys, and scores bin-pack or spread placements with CPU, memory, disk, latency, and priority. The control-plane reconciler produces start/stop/restart actions; it does not execute them or maintain durable desired-state revisions.
+The scheduler filters unhealthy or infeasible nodes, applies anti-affinity keys, and scores bin-pack or spread placements with CPU, memory, disk, latency, and priority. The control-plane reconciler still produces start/stop/restart actions as a library primitive; the gRPC deployment service currently persists desired workload specifications but does not yet connect the scheduler/reconciler to placement, replica execution, crash backoff, health probes or rescheduling.
 
 ## API and dashboard
 
-The API crate exposes health, metrics, and a WebSocket heartbeat endpoint. The dashboard is a UI scaffold displaying demonstration topology data; it is not connected to an authenticated telemetry stream.
+The API crate exposes health/metrics HTTP endpoints and generated tonic servers for consensus, node registration/heartbeats, desired/observed state streams, deployment CRUD, telemetry, Agent commands, lease renewal and workload logs. The standalone `orbit-agent` binary sends resource-sampled heartbeats and renews its bounded lease; the server fences local processes on lease expiry and enforces per-workload stale-token rejection. The CLI uses generated gRPC clients for cluster status, node registration, deployment CRUD, service listing and log tailing. The dashboard still displays demonstration topology data; bearer/mTLS authentication and live authenticated telemetry/UI deployment operations are Gap 6 work.
 
 ## Durability and concurrency requirements
 
-Persisted fencing comparisons use (term,index) lexicographic ordering. SQLite uses WAL mode and synchronous=FULL; stale tokens are rejected inside a write transaction. Production still requires durable Raft commit before issuing fences, authenticated node identity, clock-independent liveness policy, lease expiry rules, and idempotent command execution.
+Persisted fencing comparisons use (term,index) lexicographic ordering. Raft-derived epochs are assigned to committed node/deployment mutations; the agent renews a bounded lease and persists the latest accepted workload token in SQLite WAL mode with synchronous=FULL. A new workload generation kills and reaps the previous process before advancing its local fence. The RPC transport is not yet mutually authenticated, static voter membership requires operator-managed bootstrap, and volume backends do not yet enforce fencing at the storage boundary.

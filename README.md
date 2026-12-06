@@ -4,7 +4,7 @@
 
 > **Status: experimental foundation. Not a Docker or Kubernetes replacement yet.**
 >
-> The repository contains 13 Rust crates and a React + TypeScript dashboard scaffold. Verified vertical slices now include OCI container launch, Linux bridge/veth networking, service DNS/port-forwarding primitives, and a persistent Raft state machine. The production gRPC control plane, remote multi-node transport, full reconciler, persistent volumes, workload migration, and live dashboard telemetry are not yet integrated. Do not run untrusted production workloads on this build.
+> The repository contains 13 Rust crates and a React + TypeScript dashboard scaffold. Verified vertical slices now include OCI container launch, Linux bridge/veth networking, service DNS/port forwarding, persistent Raft consensus, generated tonic gRPC services, a fixed-membership peer transport, standalone node agents with expiring leases, and a three-process leader-SIGKILL failover test. The scheduler/reconciler is not yet wired to place and recover workloads across those nodes; volumes, live migration, authenticated telemetry and container-escape certification remain outstanding. Do not run untrusted production workloads on this build.
 
 ## Design goals
 
@@ -29,10 +29,10 @@
 | orbit-network | raw NETLINK_ROUTE bridge/veth/address/route/VXLAN operations, IPAM, service DNS and TCP/UDP forwarding |
 | orbit-consensus | PreVote/election, AppendEntries replication, conflict backtracking, majority commit/apply, ReadIndex, atomic snapshots, WAL compaction and fencing epochs |
 | orbit-scheduler | resource-feasibility checks, weighted placement and anti-affinity |
-| orbit-agent | SQLite WAL metadata and persistent stale-fence rejection |
+| orbit-agent | SQLite WAL metadata and persistent stale-fence rejection, consumed by the standalone gRPC agent service |
 | orbit-control-plane | deterministic desired/observed reconciliation actions |
-| orbit-api | health/metrics endpoints and WebSocket heartbeat transport |
-| orbit-cli | orbit run, orbit validate, orbit wal-check, and orbit doctor |
+| orbit-api | generated tonic consensus/control-plane/deployment/agent/telemetry services, fixed-peer Raft transport, committed state, node leases and runtime log streaming |
+| orbit-cli | orbit run, cluster init/status, node join, deploy, service list, logs, validate, wal-check, and doctor |
 
 Supporting directories contain the protobuf service contract, React dashboard, integration tests, fault-injection harness, benchmark programs, architecture records, threat model, and CI workflow.
 
@@ -52,11 +52,25 @@ The command pulls the platform-matched Alpine manifest from Docker Hub, validate
     cargo run -p orbit-cli -- doctor
     cargo run -p orbit-cli -- validate --id api-01 --cpu-millis 500 --memory-bytes 268435456
 
-Start the API heartbeat endpoint:
+Start a control-plane process with an explicit fixed odd voter set. All members must have the same voter IDs and reachable peer addresses configured before startup:
 
-    ORBIT_API_ADDR=127.0.0.1:8080 cargo run -p orbit-api
+    ORBIT_NODE_ID=cp-a ORBIT_RAFT_PEERS=cp-b=http://127.0.0.1:9190,cp-c=http://127.0.0.1:9290 ORBIT_GRPC_ADDR=127.0.0.1:9090 cargo run -p orbit-api
 
-The dashboard in dashboard/ connects to ws://localhost:8080/ws by default. Its node cards are explicitly demonstration data until a real authenticated telemetry service is connected.
+Start the node agent separately. It serves Agent RPC on port 9091, registers with the control plane, and renews its fencing lease using resource-sampled heartbeats:
+
+    ORBIT_NODE_ID=node-a ORBIT_CONTROL_PLANE_ADDR=http://127.0.0.1:9090 ORBIT_AGENT_BIND=0.0.0.0:9091 ORBIT_AGENT_ADVERTISE_ADDR=127.0.0.1:9091 cargo run -p orbit-api --bin orbit-agent
+
+Use the generated gRPC clients from the CLI:
+
+    orbit cluster status --server http://127.0.0.1:9090
+    orbit cluster init --node-id node-a --address http://127.0.0.1:9091
+    orbit deploy web --image alpine:latest --replicas 1 --cpu 1 --memory 256M
+    orbit service list
+    orbit logs web --server http://127.0.0.1:9091
+
+The node join command registers an agent and its heartbeat lease; it does not mutate the Raft voting configuration. ORBIT_RAFT_PEERS is currently a static odd-member bootstrap list. The deployment API persists desired state, but the scheduler/reconciler is not yet integrated to place replicas or restart them on node loss.
+
+The dashboard in dashboard/ connects to ws://localhost:8080/ws by default. Its node cards remain demonstration data until authenticated live telemetry and deployment UI contracts are completed.
 
 Build the dashboard:
 
@@ -72,13 +86,13 @@ Run the torn-tail fault test:
 
 Read docs/architecture.md, docs/threat-model.md, docs/protocol.md, and docs/release-readiness.md before running privileged code.
 
-The seccomp filter is a deny-list baseline, not a complete allow-list. OCI extraction is staged and path/symlink checked, but is not an openat2-based defense against a concurrent local attacker. Gate 2 verifies bridge/veth networking, DNS A/AAAA behavior and TCP/UDP forwarding; cross-node VXLAN routing has not been validated. The Raft engine has fixed odd membership and verified quorum replication/ReadIndex/snapshot recovery, but no remote Raft transport or dynamic membership service is wired into the control plane.
+The seccomp filter is a deny-list baseline, not a complete allow-list. OCI extraction is staged and path/symlink checked, but is not an openat2-based defense against a concurrent local attacker. Gate 2 verifies bridge/veth networking, DNS A/AAAA behavior and TCP/UDP forwarding; cross-node VXLAN routing has not been validated. Gap 4 verifies configured tonic Raft peer transport, quorum commits/ReadIndex, deployment CRUD, node registration/heartbeats, standalone agent leases, workload fencing, logs, CLI clients, and three-process leader failover. Dynamic Raft membership, control-plane scheduling/reconciliation, persistent volumes, and API authentication remain incomplete.
 
 ## Verification
 
 GitHub Actions checks formatting, Clippy with warnings denied, workspace tests, dashboard TypeScript, source-level safety invariants, and architecture builds for x86_64-musl and native AArch64 GNU/Linux. The active CI run is the authority for a given commit; a source edit after a run requires a new run.
 
-The CI matrix includes privileged Linux jobs for the Alpine runtime and two-container networking gates, plus deterministic Raft fault simulation and a real three-node leader-process SIGKILL/re-election test. These are subsystem gates, not a complete container-escape certification or a Jepsen test of a remote deployed cluster. Benchmarks report local primitive latency only and must be accompanied by host metadata before being used as performance claims.
+The CI matrix includes privileged Linux jobs for the Alpine runtime and two-container networking gates, deterministic Raft fault simulation, two Agent lease/fencing tests, and a real three-process gRPC cluster test that SIGKILLs the leader and verifies re-election and state convergence. These are subsystem gates, not a complete container-escape certification or a Jepsen test of a remote deployed cluster. Benchmarks report local primitive latency only and must be accompanied by host metadata before being used as performance claims.
 
 ## License
 
