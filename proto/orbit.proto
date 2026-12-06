@@ -54,7 +54,7 @@ message NodeTelemetry { string node_id = 1; uint64 timestamp_unix_ms = 2; uint64
 message CreateDeploymentRequest { WorkloadSpec workload = 1; }
 message UpdateDeploymentRequest { WorkloadSpec workload = 1; }
 message DeleteDeploymentRequest { string workload_id = 1; uint64 expected_revision = 2; }
-message GetDeploymentRequest { string workload_id = 1; }
+message GetDeploymentRequest { string workload_id = 1; bool linearizable = 2; }
 message ListDeploymentsRequest { uint64 minimum_revision = 1; }
 message DeploymentReply { bool found = 1; uint64 revision = 2; WorkloadSpec workload = 3; string reason = 4; }
 message DeleteDeploymentReply { bool deleted = 1; uint64 revision = 2; string reason = 3; }
