@@ -393,7 +393,7 @@ impl ApiState {
                         total_length: chunk.total_length,
                         checksum: chunk.checksum,
                         leader_id: leader_id.clone(),
-                    }));
+                    });
                     let mut client = proto::consensus_client::ConsensusClient::new(channel.clone());
                     let Ok(response) = client.install_snapshot(tokio_stream::iter(wire_chunks)).await else { continue; };
                     if response.into_inner().accepted {
