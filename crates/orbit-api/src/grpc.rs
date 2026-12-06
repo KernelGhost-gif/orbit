@@ -260,10 +260,7 @@ impl ApiState {
                 Ok(raft) => raft,
                 Err(_) => return,
             };
-            match raft.tick(unix_time_ms()) {
-                Ok(request) => request,
-                Err(_) => None,
-            }
+            raft.tick(unix_time_ms()).unwrap_or_default()
         };
 
         if let Some(request) = pre_vote {
@@ -399,10 +396,10 @@ impl ApiState {
                     });
                     let mut client = proto::consensus_client::ConsensusClient::new(channel.clone());
                     let Ok(response) = client.install_snapshot(tokio_stream::iter(wire_chunks)).await else { continue; };
-                    if response.into_inner().accepted {
-                        if let Ok(mut raft) = self.raft.lock() {
-                            let _ = raft.record_snapshot_response(peer, last_included_index);
-                        }
+                    if response.into_inner().accepted
+                        && let Ok(mut raft) = self.raft.lock()
+                    {
+                        let _ = raft.record_snapshot_response(peer, last_included_index);
                     }
                 }
                 Err(_) => continue,
@@ -1150,22 +1147,17 @@ where
 {
     tokio::spawn(async move {
         let mut lines = BufReader::new(reader).lines();
-        loop {
-            match lines.next_line().await {
-                Ok(Some(line)) => {
-                    let timestamp = unix_time_ms();
-                    let line = format!("[{stream_name}] {line}").into_bytes();
-                    let _ = logs.send(proto::LogEntry {
-                        term: 0,
-                        index: timestamp,
-                        command: line.clone(),
-                        crc32: crc32fast::hash(&line),
-                        workload_id: workload_id.clone(),
-                        timestamp_unix_ms: timestamp,
-                    });
-                }
-                Ok(None) | Err(_) => break,
-            }
+        while let Ok(Some(line)) = lines.next_line().await {
+            let timestamp = unix_time_ms();
+            let line = format!("[{stream_name}] {line}").into_bytes();
+            let _ = logs.send(proto::LogEntry {
+                term: 0,
+                index: timestamp,
+                command: line.clone(),
+                crc32: crc32fast::hash(&line),
+                workload_id: workload_id.clone(),
+                timestamp_unix_ms: timestamp,
+            });
         }
     });
 }
