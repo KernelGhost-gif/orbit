@@ -14,6 +14,9 @@ orbit-core = { path = "../orbit-core" }
 orbit-runtime = { path = "../orbit-runtime" }
 orbit-image = { path = "../orbit-image" }
 orbit-network = { path = "../orbit-network" }
+orbit-api = { path = "../orbit-api" }
+tokio.workspace = true
+tonic.workspace = true
 
 [dev-dependencies]
 libc.workspace = true
