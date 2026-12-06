@@ -29,7 +29,7 @@ orbit-image pulls Docker Hub OCI/Docker manifests and compressed layer blobs ove
 
 ## Networking
 
-orbit-network implements Netlink message framing/ACK validation and deterministic IPv4 pool allocation. It does not yet issue RTM_NEWLINK/RTM_NEWADDR/RTM_NEWROUTE operations, create veth/bridge/VXLAN devices, configure forwarding, or provide DNS. Those operations need explicit rollback and namespace-FD ownership.
+orbit-network issues raw NETLINK_ROUTE operations for bridge, veth, link state/master/namespace move, IPv4 address, default route, link deletion and VXLAN device creation. The runtime attaches a veth to the container namespace before releasing the init child and removes the host peer on teardown. The service DNS registry serves UDP/TCP A records with correct NODATA behavior for unsupported RR types, while async TCP/UDP forwarders expose host ports. Privileged CI exchanges real packets between two network namespaces and two Alpine containers. Cross-node VXLAN routing, remote IPAM consistency, and a production live service registry/transport remain unverified.
 
 ## Consensus and durability
 
