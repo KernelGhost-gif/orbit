@@ -1,0 +1,998 @@
+#![deny(warnings)]
+
+use crate::proto;
+use orbit_agent::NodeStore;
+use orbit_consensus::{
+    AppendEntriesRequest as RaftAppendEntriesRequest,
+    InstallSnapshotRequest as RaftInstallSnapshotRequest,
+    PreVoteRequest,
+    RaftConfig,
+    RaftEngine,
+    RaftRole,
+    RequestVoteRequest,
+};
+use orbit_core::FencingToken;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command as TokioCommand};
+use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex};
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::Stream;
+use tonic::{Request, Response, Status};
+
+type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct NodeRecord {
+    node_id: String,
+    address: String,
+    architecture: String,
+    cpu_count: u32,
+    memory_bytes: u64,
+    disk_bytes: u64,
+    sequence: u64,
+    cpu_used_millis: u64,
+    memory_used_bytes: u64,
+    disk_used_bytes: u64,
+    healthy: bool,
+    fencing: FencingToken,
+    last_seen_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct WorkloadRecord {
+    id: String,
+    image: String,
+    replicas: u32,
+    cpu_millis: u64,
+    memory_bytes: u64,
+    disk_bytes: u64,
+    fencing: FencingToken,
+}
+
+impl WorkloadRecord {
+    fn from_proto(workload: proto::WorkloadSpec) -> Result<Self, Status> {
+        validate_name(&workload.id, "workload ID")?;
+        validate_name(&workload.image, "image reference")?;
+        if workload.replicas == 0 || workload.cpu_millis == 0 || workload.memory_bytes == 0 {
+            return Err(Status::invalid_argument("replicas, CPU and memory must be positive"));
+        }
+        Ok(Self {
+            id: workload.id,
+            image: workload.image,
+            replicas: workload.replicas,
+            cpu_millis: workload.cpu_millis,
+            memory_bytes: workload.memory_bytes,
+            disk_bytes: workload.disk_bytes,
+            fencing: FencingToken {
+                term: workload.fencing_term,
+                index: workload.fencing_index,
+            },
+        })
+    }
+
+    fn to_proto(&self) -> proto::WorkloadSpec {
+        proto::WorkloadSpec {
+            id: self.id.clone(),
+            image: self.image.clone(),
+            replicas: self.replicas,
+            cpu_millis: self.cpu_millis,
+            memory_bytes: self.memory_bytes,
+            disk_bytes: self.disk_bytes,
+            fencing_term: self.fencing.term,
+            fencing_index: self.fencing.index,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ObservedRecord {
+    node_id: String,
+    workload_id: String,
+    phase: String,
+    fencing_term: u64,
+    fencing_index: u64,
+    detail: String,
+}
+
+impl From<proto::AgentEvent> for ObservedRecord {
+    fn from(event: proto::AgentEvent) -> Self {
+        Self {
+            node_id: event.node_id,
+            workload_id: event.workload_id,
+            phase: event.phase,
+            fencing_term: event.fencing_term,
+            fencing_index: event.fencing_index,
+            detail: event.detail,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum StateCommand {
+    RegisterNode(NodeRecord),
+    Heartbeat(NodeRecord),
+    UpsertDeployment(WorkloadRecord),
+    DeleteDeployment(String),
+    Observe(ObservedRecord),
+}
+
+#[derive(Clone, Debug, Default)]
+struct ClusterStore {
+    revision: u64,
+    nodes: BTreeMap<String, NodeRecord>,
+    deployments: BTreeMap<String, WorkloadRecord>,
+    observations: BTreeMap<String, proto::AgentEvent>,
+}
+
+impl ClusterStore {
+    fn apply(&mut self, command: StateCommand, revision: u64) {
+        match command {
+            StateCommand::RegisterNode(node) | StateCommand::Heartbeat(node) => {
+                self.nodes.insert(node.node_id.clone(), node);
+            }
+            StateCommand::UpsertDeployment(workload) => {
+                self.deployments.insert(workload.id.clone(), workload);
+            }
+            StateCommand::DeleteDeployment(id) => {
+                self.deployments.remove(&id);
+            }
+            StateCommand::Observe(event) => {
+                self.observations.insert(
+                    format!("{}:{}", event.node_id, event.workload_id),
+                    proto::AgentEvent {
+                        node_id: event.node_id,
+                        workload_id: event.workload_id,
+                        phase: event.phase,
+                        fencing_term: event.fencing_term,
+                        fencing_index: event.fencing_index,
+                        detail: event.detail,
+                    },
+                );
+            }
+        }
+        self.revision = self.revision.max(revision);
+    }
+
+    fn desired_state(&self) -> proto::DesiredState {
+        proto::DesiredState {
+            revision: self.revision,
+            workloads: self.deployments.values().map(WorkloadRecord::to_proto).collect(),
+        }
+    }
+
+    fn replay(bytes: &[u8], revision: u64) -> Result<Self, Status> {
+        let mut store = Self::default();
+        for line in bytes.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
+            let command: StateCommand = serde_json::from_slice(line)
+                .map_err(|error| Status::data_loss(format!("invalid committed state command: {error}")))?;
+            store.apply(command, revision);
+        }
+        Ok(store)
+    }
+}
+
+#[derive(Clone)]
+pub struct ApiState {
+    raft: Arc<Mutex<RaftEngine>>,
+    store: Arc<Mutex<ClusterStore>>,
+    desired_updates: broadcast::Sender<proto::DesiredState>,
+    read_context: Arc<AtomicU64>,
+}
+
+impl ApiState {
+    pub fn open(state_dir: &Path) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        fs::create_dir_all(state_dir)?;
+        let node_id = std::env::var("ORBIT_NODE_ID").unwrap_or_else(|_| "orbit-control".to_owned());
+        let config = RaftConfig {
+            id: node_id,
+            peers: Vec::new(),
+            election_timeout_min_ms: 250,
+            election_timeout_max_ms: 550,
+            heartbeat_interval_ms: 50,
+            random_seed: 0x0b17_cafe,
+        };
+        let now = unix_time_ms();
+        let mut raft = RaftEngine::open(config, state_dir, now)?;
+        if raft.role() != RaftRole::Leader {
+            let _ = raft.begin_pre_vote(now)?;
+        }
+        let store = ClusterStore::replay(raft.state_machine(), raft.commit_index())?;
+        let (desired_updates, _) = broadcast::channel(128);
+        Ok(Self {
+            raft: Arc::new(Mutex::new(raft)),
+            store: Arc::new(Mutex::new(store)),
+            desired_updates,
+            read_context: Arc::new(AtomicU64::new(1)),
+        })
+    }
+
+    pub fn in_memory() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let path = std::env::temp_dir().join(format!("orbit-api-{}-{nonce:x}", std::process::id()));
+        Self::open(&path)
+    }
+
+    fn persist(&self, command: StateCommand) -> Result<FencingToken, Status> {
+        let mut payload = serde_json::to_vec(&command)
+            .map_err(|error| Status::internal(format!("encode state command: {error}")))?;
+        payload.push(b'\n');
+
+        let (applied, token, revision, desired_state) = {
+            let mut raft = self.raft.lock()
+                .map_err(|_| Status::internal("Raft mutex poisoned"))?;
+            if raft.role() != RaftRole::Leader {
+                return Err(Status::unavailable(format!(
+                    "this node is not the Raft leader (term {}, leader {:?})",
+                    raft.current_term(),
+                    raft.leader_id()
+                )));
+            }
+            let index = raft.append_client_command(payload)
+                .map_err(|error| Status::unavailable(format!("Raft proposal failed: {error}")))?;
+            if raft.commit_index() < index {
+                return Err(Status::unavailable("proposal is not committed by a Raft quorum"));
+            }
+            let term = raft.current_term();
+            let applied = raft.drain_applied();
+            let revision = raft.commit_index();
+            let token = FencingToken { term, index };
+            let desired_state = {
+                let mut store = self.store.lock()
+                    .map_err(|_| Status::internal("cluster store mutex poisoned"))?;
+                for entry in &applied {
+                    for line in entry.payload.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
+                        let mutation: StateCommand = serde_json::from_slice(line)
+                            .map_err(|error| Status::data_loss(format!("decode applied command: {error}")))?;
+                        store.apply(mutation, entry.index);
+                    }
+                }
+                store.revision = store.revision.max(revision);
+                store.desired_state()
+            };
+            (applied, token, revision, desired_state)
+        };
+        let _ = applied;
+        let _ = revision;
+        let _ = self.desired_updates.send(desired_state);
+        Ok(token)
+    }
+
+    fn read_index(&self, minimum: u64) -> Result<u64, Status> {
+        let context = self.read_context.fetch_add(1, Ordering::Relaxed);
+        let raft = self.raft.lock()
+            .map_err(|_| Status::internal("Raft mutex poisoned"))?;
+        if raft.role() != RaftRole::Leader {
+            return Err(Status::unavailable("linearizable read requires the current Raft leader"));
+        }
+        if !raft.log().is_empty() || raft.commit_index() > 0 {
+            let request = raft.read_index(context)
+                .map_err(|error| Status::unavailable(format!("ReadIndex unavailable: {error}")))?;
+            if request.commit_index < minimum {
+                return Err(Status::out_of_range("committed revision is below the requested minimum"));
+            }
+            // This API starts as a single-voter control-plane. Once peers are configured,
+            // the service must collect their same-term heartbeat acknowledgements before
+            // it may return; it deliberately does not pretend a local read is a quorum read.
+            if raft.quorum_size() != 1 {
+                return Err(Status::unavailable("peer heartbeat quorum transport is not configured"));
+            }
+            return Ok(request.commit_index);
+        }
+        Err(Status::unavailable("no committed current-term entry is available"))
+    }
+
+    fn current_fence(&self) -> Result<FencingToken, Status> {
+        let raft = self.raft.lock()
+            .map_err(|_| Status::internal("Raft mutex poisoned"))?;
+        let index = raft.commit_index();
+        if index == 0 {
+            return Err(Status::unavailable("no committed fencing epoch is available"));
+        }
+        raft.fencing_token(index)
+            .map_err(|error| Status::unavailable(format!("committed fence unavailable: {error}")))
+    }
+
+    fn node(&self, id: &str) -> Result<Option<NodeRecord>, Status> {
+        let store = self.store.lock()
+            .map_err(|_| Status::internal("cluster store mutex poisoned"))?;
+        Ok(store.nodes.get(id).cloned())
+    }
+
+    fn deployment(&self, id: &str) -> Result<Option<WorkloadRecord>, Status> {
+        let store = self.store.lock()
+            .map_err(|_| Status::internal("cluster store mutex poisoned"))?;
+        Ok(store.deployments.get(id).cloned())
+    }
+
+    fn deployments(&self) -> Result<Vec<WorkloadRecord>, Status> {
+        let store = self.store.lock()
+            .map_err(|_| Status::internal("cluster store mutex poisoned"))?;
+        Ok(store.deployments.values().cloned().collect())
+    }
+
+    fn nodes(&self) -> Result<Vec<NodeRecord>, Status> {
+        let store = self.store.lock()
+            .map_err(|_| Status::internal("cluster store mutex poisoned"))?;
+        Ok(store.nodes.values().cloned().collect())
+    }
+}
+
+fn validate_name(value: &str, description: &str) -> Result<(), Status> {
+    if value.is_empty()
+        || value.len() > 253
+        || !value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/' | b':'))
+    {
+        return Err(Status::invalid_argument(format!("invalid {description}")));
+    }
+    Ok(())
+}
+
+fn unix_time_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis().min(u64::MAX as u128) as u64)
+}
+
+fn to_raft_append(request: proto::AppendEntriesRequest) -> Result<RaftAppendEntriesRequest, Status> {
+    let mut entries = Vec::with_capacity(request.entries.len());
+    for entry in request.entries {
+        if crc32fast::hash(&entry.command) != entry.crc32 {
+            return Err(Status::data_loss(format!("WAL entry {} CRC32 mismatch", entry.index)));
+        }
+        entries.push(orbit_consensus::WalRecord {
+            term: entry.term,
+            index: entry.index,
+            payload: entry.command,
+        });
+    }
+    Ok(RaftAppendEntriesRequest {
+        term: request.term,
+        leader_id: request.leader_id,
+        previous_log_index: request.previous_log_index,
+        previous_log_term: request.previous_log_term,
+        entries,
+        leader_commit: request.leader_commit,
+    })
+}
+
+fn from_raft_append_response(response: orbit_consensus::AppendEntriesResponse) -> proto::AppendEntriesReply {
+    proto::AppendEntriesReply {
+        term: response.term,
+        success: response.success,
+        match_index: response.match_index,
+        conflict_index: response.conflict_index,
+        conflict_term: response.conflict_term,
+    }
+}
+
+#[derive(Clone)]
+pub struct ConsensusRpc {
+    state: ApiState,
+}
+
+impl ConsensusRpc {
+    pub fn new(state: ApiState) -> Self { Self { state } }
+}
+
+#[tonic::async_trait]
+impl proto::consensus_server::Consensus for ConsensusRpc {
+    async fn request_vote(
+        &self,
+        request: Request<proto::VoteRequest>,
+    ) -> Result<Response<proto::VoteReply>, Status> {
+        let request = request.into_inner();
+        let mut raft = self.state.raft.lock()
+            .map_err(|_| Status::internal("Raft mutex poisoned"))?;
+        if request.pre_vote {
+            let response = raft.handle_pre_vote_request(
+                &PreVoteRequest {
+                    prospective_term: request.term,
+                    candidate_id: request.candidate_id,
+                    last_log_index: request.last_log_index,
+                    last_log_term: request.last_log_term,
+                },
+                unix_time_ms(),
+            );
+            return Ok(Response::new(proto::VoteReply {
+                term: response.term,
+                vote_granted: response.vote_granted,
+            }));
+        }
+        let response = raft.handle_request_vote(
+            &RequestVoteRequest {
+                term: request.term,
+                candidate_id: request.candidate_id,
+                last_log_index: request.last_log_index,
+                last_log_term: request.last_log_term,
+            },
+            unix_time_ms(),
+        ).map_err(|error| Status::internal(format!("RequestVote: {error}")))?;
+        Ok(Response::new(proto::VoteReply {
+            term: response.term,
+            vote_granted: response.vote_granted,
+        }))
+    }
+
+    async fn append_entries(
+        &self,
+        request: Request<proto::AppendEntriesRequest>,
+    ) -> Result<Response<proto::AppendEntriesReply>, Status> {
+        let request = to_raft_append(request.into_inner())?;
+        let mut raft = self.state.raft.lock()
+            .map_err(|_| Status::internal("Raft mutex poisoned"))?;
+        let response = raft.handle_append_entries(&request, unix_time_ms())
+            .map_err(|error| Status::internal(format!("AppendEntries: {error}")))?;
+        Ok(Response::new(from_raft_append_response(response)))
+    }
+
+    async fn install_snapshot(
+        &self,
+        request: Request<tonic::Streaming<proto::SnapshotChunk>>,
+    ) -> Result<Response<proto::SnapshotReply>, Status> {
+        let mut stream = request.into_inner();
+        let mut accepted = false;
+        let mut term = 0;
+        let mut next_offset = 0;
+        while let Some(chunk) = stream.message().await? {
+            let mut raft = self.state.raft.lock()
+                .map_err(|_| Status::internal("Raft mutex poisoned"))?;
+            let response = raft.install_snapshot_chunk(
+                &RaftInstallSnapshotRequest {
+                    term: chunk.term,
+                    leader_id: chunk.leader_id,
+                    last_included_index: chunk.last_included_index,
+                    last_included_term: chunk.last_included_term,
+                    offset: chunk.offset,
+                    total_length: chunk.total_length,
+                    checksum: chunk.checksum,
+                    data: chunk.data,
+                    done: chunk.done,
+                },
+                unix_time_ms(),
+            ).map_err(|error| Status::data_loss(format!("InstallSnapshot: {error}")))?;
+            term = response.term;
+            accepted = response.accepted;
+            next_offset = response.next_offset;
+            if !accepted { break; }
+        }
+        Ok(Response::new(proto::SnapshotReply { term, accepted, next_offset }))
+    }
+
+    async fn read_index(
+        &self,
+        request: Request<proto::ReadIndexRequest>,
+    ) -> Result<Response<proto::ReadIndexReply>, Status> {
+        let request = request.into_inner();
+        let index = self.state.read_index(request.minimum_index)?;
+        let raft = self.state.raft.lock()
+            .map_err(|_| Status::internal("Raft mutex poisoned"))?;
+        Ok(Response::new(proto::ReadIndexReply {
+            term: raft.current_term(),
+            read_index: index,
+            linearizable: true,
+        }))
+    }
+}
+
+#[derive(Clone)]
+pub struct ControlPlaneRpc {
+    state: ApiState,
+}
+
+impl ControlPlaneRpc {
+    pub fn new(state: ApiState) -> Self { Self { state } }
+}
+
+#[tonic::async_trait]
+impl proto::control_plane_server::ControlPlane for ControlPlaneRpc {
+    type WatchDesiredStateStream = BoxStream<proto::DesiredState>;
+    type ReportObservedStateStream = BoxStream<proto::ControlCommand>;
+
+    async fn register_node(
+        &self,
+        request: Request<proto::NodeRegistration>,
+    ) -> Result<Response<proto::RegistrationReply>, Status> {
+        let request = request.into_inner();
+        validate_name(&request.node_id, "node ID")?;
+        validate_name(&request.address, "node address")?;
+        validate_name(&request.architecture, "architecture")?;
+        if request.cpu_count == 0 || request.memory_bytes == 0 {
+            return Err(Status::invalid_argument("node CPU and memory capacity must be positive"));
+        }
+        let fence = self.state.current_fence()?;
+        let node = NodeRecord {
+            node_id: request.node_id,
+            address: request.address,
+            architecture: request.architecture,
+            cpu_count: request.cpu_count,
+            memory_bytes: request.memory_bytes,
+            disk_bytes: request.disk_bytes,
+            sequence: 0,
+            cpu_used_millis: 0,
+            memory_used_bytes: 0,
+            disk_used_bytes: 0,
+            healthy: true,
+            fencing: fence,
+            last_seen_unix_ms: unix_time_ms(),
+        };
+        let committed = self.state.persist(StateCommand::RegisterNode(node))?;
+        Ok(Response::new(proto::RegistrationReply {
+            accepted: true,
+            fencing_term: committed.term,
+            reason: String::new(),
+        }))
+    }
+
+    async fn heartbeat(
+        &self,
+        request: Request<proto::NodeHeartbeat>,
+    ) -> Result<Response<proto::HeartbeatReply>, Status> {
+        let request = request.into_inner();
+        let current = self.state.node(&request.node_id)?
+            .ok_or_else(|| Status::not_found("node is not registered"))?;
+        if request.sequence <= current.sequence {
+            return Err(Status::failed_precondition("heartbeat sequence is not strictly increasing"));
+        }
+        let received = FencingToken { term: request.fencing_term, index: request.fencing_index };
+        if received < current.fencing {
+            return Err(Status::failed_precondition("heartbeat carries a stale fencing epoch"));
+        }
+        let node = NodeRecord {
+            sequence: request.sequence,
+            cpu_used_millis: request.cpu_used_millis,
+            memory_used_bytes: request.memory_used_bytes,
+            disk_used_bytes: request.disk_used_bytes,
+            healthy: request.healthy,
+            fencing: received,
+            last_seen_unix_ms: unix_time_ms(),
+            ..current
+        };
+        let committed = self.state.persist(StateCommand::Heartbeat(node))?;
+        let revision = self.state.read_index(0)?;
+        Ok(Response::new(proto::HeartbeatReply {
+            accepted: true,
+            control_plane_revision: revision,
+            fencing_term: committed.term,
+            fencing_index: committed.index,
+            reason: String::new(),
+        }))
+    }
+
+    async fn watch_desired_state(
+        &self,
+        request: Request<proto::AgentStreamRequest>,
+    ) -> Result<Response<Self::WatchDesiredStateStream>, Status> {
+        let request = request.into_inner();
+        validate_name(&request.node_id, "node ID")?;
+        let _ = self.state.read_index(request.last_seen_revision)?;
+        if self.state.node(&request.node_id)?.is_none() {
+            return Err(Status::not_found("node is not registered"));
+        }
+        let initial = {
+            let store = self.state.store.lock()
+                .map_err(|_| Status::internal("cluster store mutex poisoned"))?;
+            store.desired_state()
+        };
+        let mut updates = self.state.desired_updates.subscribe();
+        let (sender, receiver) = mpsc::channel(16);
+        sender.send(Ok(initial)).await
+            .map_err(|_| Status::unavailable("desired-state subscriber closed"))?;
+        tokio::spawn(async move {
+            loop {
+                match updates.recv().await {
+                    Ok(snapshot) => {
+                        if sender.send(Ok(snapshot)).await.is_err() { break; }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
+    }
+
+    async fn report_observed_state(
+        &self,
+        request: Request<tonic::Streaming<proto::AgentEvent>>,
+    ) -> Result<Response<Self::ReportObservedStateStream>, Status> {
+        let mut incoming = request.into_inner();
+        let (sender, receiver) = mpsc::channel(16);
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            while let Ok(Some(event)) = incoming.message().await {
+                if validate_name(&event.node_id, "node ID").is_err()
+                    || validate_name(&event.workload_id, "workload ID").is_err()
+                {
+                    continue;
+                }
+                let received = FencingToken {
+                    term: event.fencing_term,
+                    index: event.fencing_index,
+                };
+                let current = match state.current_fence() {
+                    Ok(token) => token,
+                    Err(_) => continue,
+                };
+                if received < current { continue; }
+                let failed = event.phase.eq_ignore_ascii_case("failed");
+                if state.persist(StateCommand::Observe(ObservedRecord::from(event.clone()))).is_err() {
+                    continue;
+                }
+                if failed {
+                    let command = proto::ControlCommand {
+                        command_id: format!("restart-{}-{}", event.workload_id, event.fencing_index),
+                        workload_id: event.workload_id,
+                        action: "restart".to_owned(),
+                        fencing_term: current.term,
+                        fencing_index: current.index.saturating_add(1),
+                        payload: Vec::new(),
+                    };
+                    if sender.send(Ok(command)).await.is_err() { break; }
+                }
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
+    }
+}
+
+#[derive(Clone)]
+pub struct DeploymentRpc {
+    state: ApiState,
+}
+
+impl DeploymentRpc {
+    pub fn new(state: ApiState) -> Self { Self { state } }
+
+    fn reply(revision: u64, workload: Option<WorkloadRecord>, reason: String) -> proto::DeploymentReply {
+        proto::DeploymentReply {
+            found: workload.is_some(),
+            revision,
+            workload: workload.map(|value| value.to_proto()),
+            reason,
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl proto::deployment_service_server::DeploymentService for DeploymentRpc {
+    async fn create_deployment(
+        &self,
+        request: Request<proto::CreateDeploymentRequest>,
+    ) -> Result<Response<proto::DeploymentReply>, Status> {
+        let workload = WorkloadRecord::from_proto(
+            request.into_inner().workload.ok_or_else(|| Status::invalid_argument("workload is required"))?
+        )?;
+        if self.state.deployment(&workload.id)?.is_some() {
+            return Err(Status::already_exists("deployment already exists"));
+        }
+        let token = self.state.persist(StateCommand::UpsertDeployment(workload.clone()))?;
+        let revision = self.state.read_index(0)?;
+        let mut value = workload;
+        value.fencing = token;
+        Ok(Response::new(Self::reply(revision, Some(value), String::new())))
+    }
+
+    async fn update_deployment(
+        &self,
+        request: Request<proto::UpdateDeploymentRequest>,
+    ) -> Result<Response<proto::DeploymentReply>, Status> {
+        let workload = WorkloadRecord::from_proto(
+            request.into_inner().workload.ok_or_else(|| Status::invalid_argument("workload is required"))?
+        )?;
+        if self.state.deployment(&workload.id)?.is_none() {
+            return Err(Status::not_found("deployment does not exist"));
+        }
+        let token = self.state.persist(StateCommand::UpsertDeployment(workload.clone()))?;
+        let revision = self.state.read_index(0)?;
+        let mut value = workload;
+        value.fencing = token;
+        Ok(Response::new(Self::reply(revision, Some(value), String::new())))
+    }
+
+    async fn delete_deployment(
+        &self,
+        request: Request<proto::DeleteDeploymentRequest>,
+    ) -> Result<Response<proto::DeleteDeploymentReply>, Status> {
+        let request = request.into_inner();
+        validate_name(&request.workload_id, "workload ID")?;
+        let _ = self.state.read_index(request.expected_revision)?;
+        if self.state.deployment(&request.workload_id)?.is_none() {
+            return Err(Status::not_found("deployment does not exist"));
+        }
+        self.state.persist(StateCommand::DeleteDeployment(request.workload_id))?;
+        let revision = self.state.read_index(0)?;
+        Ok(Response::new(proto::DeleteDeploymentReply {
+            deleted: true,
+            revision,
+            reason: String::new(),
+        }))
+    }
+
+    async fn get_deployment(
+        &self,
+        request: Request<proto::GetDeploymentRequest>,
+    ) -> Result<Response<proto::DeploymentReply>, Status> {
+        let id = request.into_inner().workload_id;
+        validate_name(&id, "workload ID")?;
+        let revision = self.state.read_index(0)?;
+        Ok(Response::new(Self::reply(revision, self.state.deployment(&id)?, String::new())))
+    }
+
+    async fn list_deployments(
+        &self,
+        request: Request<proto::ListDeploymentsRequest>,
+    ) -> Result<Response<proto::DeploymentList>, Status> {
+        let minimum = request.into_inner().minimum_revision;
+        let revision = self.state.read_index(minimum)?;
+        Ok(Response::new(proto::DeploymentList {
+            revision,
+            workloads: self.state.deployments()?.iter().map(WorkloadRecord::to_proto).collect(),
+        }))
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct StartWorkload {
+    image: String,
+    #[serde(default = "default_command")]
+    command: Vec<String>,
+    #[serde(default = "default_cpu")]
+    cpu_millis: u64,
+    #[serde(default = "default_memory")]
+    memory_bytes: u64,
+    #[serde(default = "default_pids")]
+    pids_max: u64,
+}
+
+fn default_command() -> Vec<String> { vec!["/bin/sh".to_owned()] }
+fn default_cpu() -> u64 { 1000 }
+fn default_memory() -> u64 { 256 * 1024 * 1024 }
+fn default_pids() -> u64 { 128 }
+
+#[derive(Clone)]
+pub struct AgentRpc {
+    store: Arc<Mutex<NodeStore>>,
+    children: Arc<AsyncMutex<BTreeMap<String, Child>>>,
+    logs: broadcast::Sender<proto::LogEntry>,
+    orbit_binary: String,
+}
+
+impl AgentRpc {
+    pub fn open(path: &Path) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let store = NodeStore::open(path)?;
+        let (logs, _) = broadcast::channel(512);
+        Ok(Self {
+            store: Arc::new(Mutex::new(store)),
+            children: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            logs,
+            orbit_binary: std::env::var("ORBIT_CLI_BIN").unwrap_or_else(|_| "orbit".to_owned()),
+        })
+    }
+
+    async fn terminate(&self, workload_id: &str) -> Result<(), Status> {
+        if let Some(mut child) = self.children.lock().await.remove(workload_id) {
+            child.kill().await.map_err(|error| Status::internal(format!("kill workload: {error}")))?;
+            let _ = child.wait().await;
+        }
+        Ok(())
+    }
+
+    async fn start(&self, workload_id: &str, specification: StartWorkload) -> Result<(), Status> {
+        validate_name(&specification.image, "image reference")?;
+        if specification.command.is_empty() || specification.cpu_millis == 0 || specification.memory_bytes == 0 || specification.pids_max == 0 {
+            return Err(Status::invalid_argument("command and resource limits must be positive"));
+        }
+        self.terminate(workload_id).await?;
+        let mut child = TokioCommand::new(&self.orbit_binary)
+            .arg("run")
+            .arg("--cpu")
+            .arg(format!("{}.{}", specification.cpu_millis / 1000, (specification.cpu_millis % 1000) / 100))
+            .arg("--memory")
+            .arg(specification.memory_bytes.to_string())
+            .arg("--pids")
+            .arg(specification.pids_max.to_string())
+            .arg(&specification.image)
+            .arg("--")
+            .args(&specification.command)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|error| Status::unavailable(format!("launch orbit runtime: {error}")))?;
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        self.children.lock().await.insert(workload_id.to_owned(), child);
+        if let Some(stdout) = stdout {
+            spawn_log_reader(workload_id.to_owned(), "stdout".to_owned(), stdout, self.logs.clone());
+        }
+        if let Some(stderr) = stderr {
+            spawn_log_reader(workload_id.to_owned(), "stderr".to_owned(), stderr, self.logs.clone());
+        }
+        Ok(())
+    }
+}
+
+fn spawn_log_reader<R>(
+    workload_id: String,
+    stream_name: String,
+    reader: R,
+    logs: broadcast::Sender<proto::LogEntry>,
+)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(reader).lines();
+        loop {
+            match lines.next_line().await {
+                Ok(Some(line)) => {
+                    let timestamp = unix_time_ms();
+                    let line = format!("[{stream_name}] {line}").into_bytes();
+                    let _ = logs.send(proto::LogEntry {
+                        term: 0,
+                        index: timestamp,
+                        command: line.clone(),
+                        crc32: crc32fast::hash(&line),
+                        workload_id: workload_id.clone(),
+                        timestamp_unix_ms: timestamp,
+                    });
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+    });
+}
+
+#[tonic::async_trait]
+impl proto::agent_server::Agent for AgentRpc {
+    type StreamLogsStream = BoxStream<proto::LogEntry>;
+
+    async fn execute(
+        &self,
+        request: Request<proto::ControlCommand>,
+    ) -> Result<Response<proto::CommandResult>, Status> {
+        let command = request.into_inner();
+        validate_name(&command.command_id, "command ID")?;
+        validate_name(&command.workload_id, "workload ID")?;
+        if command.fencing_term == 0 || command.fencing_index == 0 {
+            return Err(Status::invalid_argument("a non-zero committed fencing epoch is required"));
+        }
+        let token = FencingToken {
+            term: command.fencing_term,
+            index: command.fencing_index,
+        };
+        self.store.lock()
+            .map_err(|_| Status::internal("agent store mutex poisoned"))?
+            .apply_fence(&command.workload_id, token)
+            .map_err(|error| Status::failed_precondition(format!("fencing rejected command: {error}")))?;
+
+        let result = match command.action.as_str() {
+            "start" | "run" | "restart" => {
+                let specification: StartWorkload = serde_json::from_slice(&command.payload)
+                    .map_err(|error| Status::invalid_argument(format!("invalid workload payload: {error}")))?;
+                self.start(&command.workload_id, specification).await
+            }
+            "stop" | "kill" => self.terminate(&command.workload_id).await,
+            action => Err(Status::invalid_argument(format!("unsupported container action: {action}"))),
+        };
+        match result {
+            Ok(()) => Ok(Response::new(proto::CommandResult {
+                command_id: command.command_id,
+                success: true,
+                detail: "fencing epoch accepted and runtime action completed".to_owned(),
+            })),
+            Err(error) => Ok(Response::new(proto::CommandResult {
+                command_id: command.command_id,
+                success: false,
+                detail: error.to_string(),
+            })),
+        }
+    }
+
+    async fn stream_logs(
+        &self,
+        request: Request<proto::LogRequest>,
+    ) -> Result<Response<Self::StreamLogsStream>, Status> {
+        let request = request.into_inner();
+        validate_name(&request.workload_id, "workload ID")?;
+        let mut logs = self.logs.subscribe();
+        let workload_id = request.workload_id;
+        let since_unix_ms = request.since_unix_ms;
+        let (sender, receiver) = mpsc::channel(32);
+        tokio::spawn(async move {
+            loop {
+                match logs.recv().await {
+                    Ok(entry) if entry.workload_id == workload_id && entry.timestamp_unix_ms >= since_unix_ms => {
+                        if sender.send(Ok(entry)).await.is_err() { break; }
+                    }
+                    Ok(_) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
+    }
+}
+
+#[derive(Clone)]
+pub struct TelemetryRpc {
+    state: ApiState,
+}
+
+impl TelemetryRpc {
+    pub fn new(state: ApiState) -> Self { Self { state } }
+}
+
+#[tonic::async_trait]
+impl proto::telemetry_server::Telemetry for TelemetryRpc {
+    type StreamTelemetryStream = BoxStream<proto::NodeTelemetry>;
+
+    async fn stream_telemetry(
+        &self,
+        request: Request<proto::TelemetryRequest>,
+    ) -> Result<Response<Self::StreamTelemetryStream>, Status> {
+        let request = request.into_inner();
+        if !request.node_id.is_empty() {
+            validate_name(&request.node_id, "node ID")?;
+        }
+        let interval = request.interval_ms.clamp(100, 30_000);
+        let state = self.state.clone();
+        let (sender, receiver) = mpsc::channel(32);
+        tokio::spawn(async move {
+            let mut timer = tokio::time::interval(std::time::Duration::from_millis(u64::from(interval)));
+            loop {
+                timer.tick().await;
+                let nodes = match state.nodes() {
+                    Ok(nodes) => nodes,
+                    Err(_) => break,
+                };
+                for node in nodes {
+                    if !request.node_id.is_empty() && node.node_id != request.node_id { continue; }
+                    let telemetry = proto::NodeTelemetry {
+                        node_id: node.node_id,
+                        timestamp_unix_ms: node.last_seen_unix_ms,
+                        cpu_used_millis: node.cpu_used_millis,
+                        memory_used_bytes: node.memory_used_bytes,
+                        disk_used_bytes: node.disk_used_bytes,
+                        network_rtt_micros: 0,
+                        healthy: node.healthy,
+                    };
+                    if sender.send(Ok(telemetry)).await.is_err() { return; }
+                }
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
+    }
+}
+
+pub async fn serve_grpc(
+    address: std::net::SocketAddr,
+    state: ApiState,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let agent_state_path = std::env::var_os("ORBIT_AGENT_STATE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(".orbit-agent/agent.sqlite"));
+    let agent = AgentRpc::open(&agent_state_path)?;
+    tonic::transport::Server::builder()
+        .add_service(proto::consensus_server::ConsensusServer::new(ConsensusRpc::new(state.clone())))
+        .add_service(proto::control_plane_server::ControlPlaneServer::new(ControlPlaneRpc::new(state.clone())))
+        .add_service(proto::deployment_service_server::DeploymentServiceServer::new(DeploymentRpc::new(state.clone())))
+        .add_service(proto::agent_server::AgentServer::new(agent))
+        .add_service(proto::telemetry_server::TelemetryServer::new(TelemetryRpc::new(state)))
+        .serve(address)
+        .await?;
+    Ok(())
+}
