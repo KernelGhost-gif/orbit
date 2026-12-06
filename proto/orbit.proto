@@ -9,8 +9,16 @@ service Consensus {
 }
 service ControlPlane {
   rpc RegisterNode(NodeRegistration) returns (RegistrationReply);
+  rpc Heartbeat(NodeHeartbeat) returns (HeartbeatReply);
   rpc WatchDesiredState(AgentStreamRequest) returns (stream DesiredState);
   rpc ReportObservedState(stream AgentEvent) returns (stream ControlCommand);
+}
+service DeploymentService {
+  rpc CreateDeployment(CreateDeploymentRequest) returns (DeploymentReply);
+  rpc UpdateDeployment(UpdateDeploymentRequest) returns (DeploymentReply);
+  rpc DeleteDeployment(DeleteDeploymentRequest) returns (DeleteDeploymentReply);
+  rpc GetDeployment(GetDeploymentRequest) returns (DeploymentReply);
+  rpc ListDeployments(ListDeploymentsRequest) returns (DeploymentList);
 }
 service Agent {
   rpc Execute(ControlCommand) returns (CommandResult);
@@ -22,13 +30,15 @@ message VoteRequest { uint64 term = 1; string candidate_id = 2; uint64 last_log_
 message VoteReply { uint64 term = 1; bool vote_granted = 2; }
 message LogEntry { uint64 term = 1; uint64 index = 2; bytes command = 3; uint32 crc32 = 4; }
 message AppendEntriesRequest { uint64 term = 1; string leader_id = 2; uint64 previous_log_index = 3; uint64 previous_log_term = 4; repeated LogEntry entries = 5; uint64 leader_commit = 6; }
-message AppendEntriesReply { uint64 term = 1; bool success = 2; uint64 match_index = 3; uint64 conflict_index = 4; }
-message SnapshotChunk { uint64 term = 1; uint64 last_included_index = 2; uint64 last_included_term = 3; uint64 offset = 4; bytes data = 5; bool done = 6; }
-message SnapshotReply { uint64 term = 1; bool accepted = 2; }
-message ReadIndexRequest { uint64 minimum_index = 1; }
+message AppendEntriesReply { uint64 term = 1; bool success = 2; uint64 match_index = 3; uint64 conflict_index = 4; optional uint64 conflict_term = 5; }
+message SnapshotChunk { uint64 term = 1; uint64 last_included_index = 2; uint64 last_included_term = 3; uint64 offset = 4; bytes data = 5; bool done = 6; uint64 total_length = 7; uint32 checksum = 8; }
+message SnapshotReply { uint64 term = 1; bool accepted = 2; uint64 next_offset = 3; }
+message ReadIndexRequest { uint64 minimum_index = 1; uint64 context = 2; }
 message ReadIndexReply { uint64 term = 1; uint64 read_index = 2; bool linearizable = 3; }
 message NodeRegistration { string node_id = 1; string address = 2; string architecture = 3; uint32 cpu_count = 4; uint64 memory_bytes = 5; uint64 disk_bytes = 6; }
 message RegistrationReply { bool accepted = 1; uint64 fencing_term = 2; string reason = 3; }
+message NodeHeartbeat { string node_id = 1; uint64 sequence = 2; uint64 fencing_term = 3; uint64 fencing_index = 4; uint64 cpu_used_millis = 5; uint64 memory_used_bytes = 6; uint64 disk_used_bytes = 7; bool healthy = 8; }
+message HeartbeatReply { bool accepted = 1; uint64 control_plane_revision = 2; uint64 fencing_term = 3; uint64 fencing_index = 4; string reason = 5; }
 message AgentStreamRequest { string node_id = 1; uint64 last_seen_revision = 2; }
 message DesiredState { uint64 revision = 1; repeated WorkloadSpec workloads = 2; }
 message WorkloadSpec { string id = 1; string image = 2; uint32 replicas = 3; uint64 cpu_millis = 4; uint64 memory_bytes = 5; uint64 disk_bytes = 6; uint64 fencing_term = 7; uint64 fencing_index = 8; }
@@ -38,3 +48,11 @@ message CommandResult { string command_id = 1; bool success = 2; string detail =
 message LogRequest { string workload_id = 1; uint64 since_unix_ms = 2; }
 message TelemetryRequest { string node_id = 1; uint32 interval_ms = 2; }
 message NodeTelemetry { string node_id = 1; uint64 timestamp_unix_ms = 2; uint64 cpu_used_millis = 3; uint64 memory_used_bytes = 4; uint64 disk_used_bytes = 5; uint64 network_rtt_micros = 6; bool healthy = 7; }
+message CreateDeploymentRequest { WorkloadSpec workload = 1; }
+message UpdateDeploymentRequest { WorkloadSpec workload = 1; }
+message DeleteDeploymentRequest { string workload_id = 1; uint64 expected_revision = 2; }
+message GetDeploymentRequest { string workload_id = 1; }
+message ListDeploymentsRequest { uint64 minimum_revision = 1; }
+message DeploymentReply { bool found = 1; uint64 revision = 2; WorkloadSpec workload = 3; string reason = 4; }
+message DeleteDeploymentReply { bool deleted = 1; uint64 revision = 2; string reason = 3; }
+message DeploymentList { uint64 revision = 1; repeated WorkloadSpec workloads = 2; }
