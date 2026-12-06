@@ -3,7 +3,7 @@
 use orbit_api::proto::consensus_client::ConsensusClient;
 use orbit_api::proto::deployment_service_client::DeploymentServiceClient;
 use orbit_api::proto::{
-    CreateDeploymentRequest, ListDeploymentsRequest, ReadIndexRequest, WorkloadSpec,
+    CreateDeploymentRequest, GetDeploymentRequest, ListDeploymentsRequest, ReadIndexRequest, WorkloadSpec,
 };
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, TcpListener};
@@ -143,6 +143,23 @@ async fn verify_deployment(address: SocketAddr, minimum_revision: u64) -> bool {
         && workload.replicas == 6
         && workload.fencing_term > 0
         && workload.fencing_index > 0
+}
+
+
+async fn verify_local_deployment(address: SocketAddr, minimum_revision: u64) -> bool {
+    let Ok(channel) = connect(address).await else { return false; };
+    let mut client = DeploymentServiceClient::new(channel);
+    let Ok(response) = client.get_deployment(Request::new(GetDeploymentRequest {
+        workload_id: "api-failover-test".to_owned(),
+        linearizable: false,
+    })).await else { return false; };
+    let response = response.into_inner();
+    response.revision >= minimum_revision
+        && response.workload.is_some_and(|workload| {
+            workload.replicas == 6
+                && workload.fencing_term > 0
+                && workload.fencing_index > 0
+        })
 }
 
 async fn stop_process(process: &mut NodeProcess) {
