@@ -59,6 +59,45 @@ enum Command {
     WalCheck { #[arg(value_name = "PATH")] path: PathBuf },
     /// Report host-kernel prerequisites without modifying host state.
     Doctor,
+    /// Initialize the local control-plane node registration.
+    Cluster {
+        #[command(subcommand)]
+        command: ClusterCommand,
+    },
+    /// Register a node with an existing control plane.
+    Node {
+        #[command(subcommand)]
+        command: NodeCommand,
+    },
+    /// Create a deployment through the real gRPC control-plane API.
+    Deploy {
+        app: String,
+        #[arg(long)]
+        image: String,
+        #[arg(long, default_value_t = 1)]
+        replicas: u32,
+        #[arg(long, default_value = "1")]
+        cpu: String,
+        #[arg(long, default_value = "256M")]
+        memory: String,
+        #[arg(long, default_value_t = 0)]
+        disk_bytes: u64,
+        #[arg(long, default_value = "http://127.0.0.1:9090")]
+        server: String,
+    },
+    /// List deployment-backed services from the control plane.
+    Service {
+        #[command(subcommand)]
+        command: ServiceCommand,
+    },
+    /// Tail container logs from a node agent.
+    Logs {
+        workload_id: String,
+        #[arg(long, default_value_t = 0)]
+        since_unix_ms: u64,
+        #[arg(long, default_value = "http://127.0.0.1:9090")]
+        server: String,
+    },
     #[command(name = "__orbit-init", hide = true)]
     Init {
         #[arg(long)]
@@ -87,6 +126,43 @@ enum Command {
         network_gateway: Option<Ipv4Addr>,
         #[arg(last = true, required = true, allow_hyphen_values = true)]
         command: Vec<OsString>,
+    },
+}
+
+
+#[derive(Debug, Subcommand)]
+enum ClusterCommand {
+    Init {
+        #[arg(long)]
+        node_id: String,
+        #[arg(long)]
+        address: String,
+        #[arg(long, default_value = "http://127.0.0.1:9090")]
+        server: String,
+    },
+    Status {
+        #[arg(long, default_value = "http://127.0.0.1:9090")]
+        server: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum NodeCommand {
+    Join {
+        #[arg(long)]
+        node_id: String,
+        #[arg(long)]
+        address: String,
+        #[arg(long, default_value = "http://127.0.0.1:9090")]
+        server: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ServiceCommand {
+    List {
+        #[arg(long, default_value = "http://127.0.0.1:9090")]
+        server: String,
     },
 }
 
@@ -168,6 +244,147 @@ fn orbit_home() -> Result<PathBuf, io::Error> {
     Ok(PathBuf::from(home).join(".local/share/orbit"))
 }
 
+
+fn host_memory_bytes() -> u64 {
+    let Ok(contents) = std::fs::read_to_string("/proc/meminfo") else { return 0; };
+    for line in contents.lines() {
+        if let Some(value) = line.strip_prefix("MemTotal:") {
+            let kilobytes = value.split_whitespace().next()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0);
+            return kilobytes.saturating_mul(1024);
+        }
+    }
+    0
+}
+
+async fn register_node(
+    server: &str,
+    node_id: String,
+    address: String,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use orbit_api::proto::control_plane_client::ControlPlaneClient;
+    use orbit_api::proto::NodeRegistration;
+
+    let mut client = ControlPlaneClient::connect(server.to_owned()).await?;
+    let cpu_count = std::thread::available_parallelism().map_or(1, |count| count.get() as u32);
+    let response = client.register_node(NodeRegistration {
+        node_id: node_id.clone(),
+        address,
+        architecture: std::env::consts::ARCH.to_owned(),
+        cpu_count,
+        memory_bytes: host_memory_bytes(),
+        disk_bytes: 0,
+    }).await?.into_inner();
+    if !response.accepted {
+        return Err(format!("node registration rejected: {}", response.reason).into());
+    }
+    println!("node registered: {node_id} (fencing term {})", response.fencing_term);
+    Ok(())
+}
+
+async fn cluster_status(server: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use orbit_api::proto::consensus_client::ConsensusClient;
+    use orbit_api::proto::deployment_service_client::DeploymentServiceClient;
+    use orbit_api::proto::{ListDeploymentsRequest, ReadIndexRequest};
+
+    let mut consensus = ConsensusClient::connect(server.to_owned()).await?;
+    let read = consensus.read_index(ReadIndexRequest { minimum_index: 0, context: 0 })
+        .await?.into_inner();
+    if !read.linearizable {
+        return Err("control-plane did not provide a linearizable cluster status read".into());
+    }
+    let mut deployments = DeploymentServiceClient::connect(server.to_owned()).await?;
+    let list = deployments.list_deployments(ListDeploymentsRequest { minimum_revision: read.read_index })
+        .await?.into_inner();
+    println!("Raft term: {}", read.term);
+    println!("Committed revision: {}", read.read_index);
+    println!("Deployments: {}", list.workloads.len());
+    for workload in list.workloads {
+        println!(
+            "{}  {}  replicas={}  cpu={}m  memory={}B  fence={}:{}",
+            workload.id,
+            workload.image,
+            workload.replicas,
+            workload.cpu_millis,
+            workload.memory_bytes,
+            workload.fencing_term,
+            workload.fencing_index
+        );
+    }
+    Ok(())
+}
+
+async fn deploy(
+    server: &str,
+    app: String,
+    image: String,
+    replicas: u32,
+    cpu: String,
+    memory: String,
+    disk_bytes: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use orbit_api::proto::deployment_service_client::DeploymentServiceClient;
+    use orbit_api::proto::{CreateDeploymentRequest, WorkloadSpec};
+
+    let cpu_millis = parse_cpu_millis(&cpu)?;
+    let memory_bytes = parse_bytes(&memory)?;
+    let mut client = DeploymentServiceClient::connect(server.to_owned()).await?;
+    let response = client.create_deployment(CreateDeploymentRequest {
+        workload: Some(WorkloadSpec {
+            id: app,
+            image,
+            replicas,
+            cpu_millis,
+            memory_bytes,
+            disk_bytes,
+            fencing_term: 0,
+            fencing_index: 0,
+        }),
+    }).await?.into_inner();
+    if !response.found {
+        return Err(format!("deployment was not created: {}", response.reason).into());
+    }
+    let workload = response.workload.ok_or("server returned no deployment after creation")?;
+    println!(
+        "deployment {} committed at revision {} (fence {}:{})",
+        workload.id, response.revision, workload.fencing_term, workload.fencing_index
+    );
+    Ok(())
+}
+
+async fn list_services(server: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use orbit_api::proto::deployment_service_client::DeploymentServiceClient;
+    use orbit_api::proto::ListDeploymentsRequest;
+
+    let mut client = DeploymentServiceClient::connect(server.to_owned()).await?;
+    let response = client.list_deployments(ListDeploymentsRequest { minimum_revision: 0 }).await?.into_inner();
+    println!("services at revision {}:", response.revision);
+    for workload in response.workloads {
+        println!("{}\t{}\treplicas={}", workload.id, workload.image, workload.replicas);
+    }
+    Ok(())
+}
+
+async fn tail_logs(
+    server: &str,
+    workload_id: String,
+    since_unix_ms: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use orbit_api::proto::agent_client::AgentClient;
+    use orbit_api::proto::LogRequest;
+    use std::io::Write;
+
+    let mut client = AgentClient::connect(server.to_owned()).await?;
+    let mut stream = client.stream_logs(LogRequest { workload_id, since_unix_ms }).await?.into_inner();
+    while let Some(entry) = stream.message().await? {
+        let line = String::from_utf8_lossy(&entry.command);
+        println!("[{}] {}", entry.timestamp_unix_ms, line);
+        std::io::stdout().flush()?;
+    }
+    Ok(())
+}
+
 fn helper_main(
     rootfs: PathBuf,
     state_dir: PathBuf,
@@ -189,7 +406,8 @@ fn status_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match Cli::parse().command {
         Command::Run {
             image, cpu, memory, memory_swap, pids, network_ip, network_bridge,
@@ -266,6 +484,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("- OverlayFS, procfs, seccomp-BPF, and close_range support");
             println!("- set ORBIT_CGROUP_ROOT to a delegated cgroup v2 subtree when /sys/fs/cgroup is not delegated");
             println!("- privileged kernel isolation tests are separate from this diagnostic");
+        }
+        Command::Cluster { command: ClusterCommand::Init { node_id, address, server } } => {
+            register_node(&server, node_id, address).await?;
+        }
+        Command::Cluster { command: ClusterCommand::Status { server } } => {
+            cluster_status(&server).await?;
+        }
+        Command::Node { command: NodeCommand::Join { node_id, address, server } } => {
+            register_node(&server, node_id, address).await?;
+        }
+        Command::Deploy { app, image, replicas, cpu, memory, disk_bytes, server } => {
+            deploy(&server, app, image, replicas, cpu, memory, disk_bytes).await?;
+        }
+        Command::Service { command: ServiceCommand::List { server } } => {
+            list_services(&server).await?;
+        }
+        Command::Logs { workload_id, since_unix_ms, server } => {
+            tail_logs(&server, workload_id, since_unix_ms).await?;
         }
     }
     Ok(())
