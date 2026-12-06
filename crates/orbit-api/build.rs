@@ -1,1 +1,8 @@
-fn main() -> Result<(), Box<dyn std::error::Error>> {\n    tonic_prost_build::configure()\n        .build_server(true)\n        .build_client(true)\n        .compile_protos(&["../../proto/orbit.proto"], &["../../proto"])?;\n    println!("cargo:rerun-if-changed=../../proto/orbit.proto");\n    Ok(())\n}\n
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tonic_prost_build::configure()
+        .build_server(true)
+        .build_client(true)
+        .compile_protos(&["../../proto/orbit.proto"], &["../../proto"])?;
+    println!("cargo:rerun-if-changed=../../proto/orbit.proto");
+    Ok(())
+}
