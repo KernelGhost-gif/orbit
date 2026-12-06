@@ -2,7 +2,7 @@
 
 ## Current implementation boundary
 
-ORBIT is an experimental Linux-native runtime and orchestration research project. The repository contains independently testable primitives, not a production replacement for Docker or Kubernetes. This release does not claim successful container creation, multi-host scheduling, full Raft safety, VXLAN operation, or persistent-volume failover.
+ORBIT is an experimental Linux-native runtime and orchestration research project, not a production replacement for Docker or Kubernetes. CI now verifies the OCI container launch path, bridge/veth networking, service DNS and port forwarding, and the persistent Raft replication/read/snapshot engine. This does not establish multi-host VXLAN routing, remote Raft transport, production orchestration, or persistent-volume failover.
 
 ## Process and trust boundaries
 
@@ -29,13 +29,13 @@ orbit-image pulls Docker Hub OCI/Docker manifests and compressed layer blobs ove
 
 ## Networking
 
-orbit-network implements Netlink message framing/ACK validation and deterministic IPv4 pool allocation. It does not yet issue RTM_NEWLINK/RTM_NEWADDR/RTM_NEWROUTE operations, create veth/bridge/VXLAN devices, configure forwarding, or provide DNS. Those operations need explicit rollback and namespace-FD ownership.
+orbit-network issues raw NETLINK_ROUTE operations for bridge, veth, link state/master/namespace move, IPv4 address, default route, link deletion and VXLAN device creation. The runtime attaches a veth to the container namespace before releasing the init child and removes the host peer on teardown. The service DNS registry serves UDP/TCP A records with correct NODATA behavior for unsupported RR types, while async TCP/UDP forwarders expose host ports. Privileged CI exchanges real packets between two network namespaces and two Alpine containers. Cross-node VXLAN routing, remote IPAM consistency, and a production live service registry/transport remain unverified.
 
 ## Consensus and durability
 
 The WAL frame is magic[4] | term[u64 LE] | index[u64 LE] | length[u32 LE] | crc32[u32 LE] | payload. Each append writes the frame and calls sync_data. Recovery truncates incomplete tail headers/payloads and rejects a complete record with a bad CRC or non-monotonic sequence.
 
-The included RaftNode models a small election transition only. It is not a complete Raft implementation: AppendEntries replication, conflict backtracking, PreVote quorum rules, commit advancement, snapshots, membership changes, and ReadIndex are not implemented. The protobuf contract records the planned service surface but is not generated into a running gRPC server.
+orbit-consensus now provides persistent PreVote and RequestVote transitions, AppendEntries replication, conflict-term/first-index backtracking, current-term majority commit, an exactly-once drainable committed-entry apply queue, linearizable ReadIndex after current-term commit and heartbeat quorum, checksummed atomic hard state, chunked InstallSnapshot, atomic snapshots, WAL suffix truncation/prefix compaction, and committed `(term,index)` fencing epochs. Membership is fixed to an odd voter set; dynamic membership and a remote transport are not implemented. CI runs 50 deterministic three-node fault seeds, interrupted WAL replacement, single-node SIGKILL recovery, and a real three-node leader-process SIGKILL followed by B/C re-election. The protobuf contract is still not generated into a running gRPC server.
 
 ## Scheduling and reconciliation
 
