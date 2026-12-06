@@ -492,12 +492,11 @@ impl ApiState {
         Err(Status::unavailable("ReadIndex did not receive a same-term majority heartbeat acknowledgement"))
     }
 
-    fn persist(&self, command: StateCommand) -> Result<FencingToken, Status> {
-        let mut payload = serde_json::to_vec(&command)
-            .map_err(|error| Status::internal(format!("encode state command: {error}")))?;
-        payload.push(b'\n');
-
-        let (applied, token, revision, desired_state) = {
+    async fn persist(&self, mut command: StateCommand) -> Result<FencingToken, Status> {
+        let mut payload;
+        let expected_index;
+        let expected_term;
+        {
             let mut raft = self.raft.lock()
                 .map_err(|_| Status::internal("Raft mutex poisoned"))?;
             if raft.role() != RaftRole::Leader {
@@ -507,58 +506,78 @@ impl ApiState {
                     raft.leader_id()
                 )));
             }
-            let index = raft.append_client_command(payload)
-                .map_err(|error| Status::unavailable(format!("Raft proposal failed: {error}")))?;
-            if raft.commit_index() < index {
-                return Err(Status::unavailable("proposal is not committed by a Raft quorum"));
+            expected_index = raft.last_log_index().saturating_add(1);
+            expected_term = raft.current_term();
+            match &mut command {
+                StateCommand::RegisterNode(node) => {
+                    node.fencing = FencingToken { term: expected_term, index: expected_index };
+                }
+                StateCommand::UpsertDeployment(workload) => {
+                    workload.fencing = FencingToken { term: expected_term, index: expected_index };
+                }
+                StateCommand::Heartbeat(_) | StateCommand::DeleteDeployment(_) | StateCommand::Observe(_) => {}
             }
-            let term = raft.current_term();
+            payload = serde_json::to_vec(&command)
+                .map_err(|error| Status::internal(format!("encode state command: {error}")))?;
+            payload.push(b'\n');
+            let appended = raft.append_client_command(payload)
+                .map_err(|error| Status::unavailable(format!("Raft proposal failed: {error}")))?;
+            if appended != expected_index {
+                return Err(Status::internal("Raft returned an unexpected proposal index"));
+            }
+        }
+
+        let mut committed = false;
+        for _ in 0..25 {
+            if self.peers.is_empty() {
+                committed = self.raft.lock()
+                    .map(|raft| raft.commit_index() >= expected_index)
+                    .unwrap_or(false);
+            } else {
+                self.replicate_round().await;
+                committed = self.raft.lock()
+                    .map(|raft| raft.commit_index() >= expected_index)
+                    .unwrap_or(false);
+            }
+            if committed { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if !committed {
+            return Err(Status::unavailable("Raft proposal did not reach a voting majority before the commit deadline"));
+        }
+
+        let (applied, revision, snapshot_state, snapshot_index, last_applied) = {
+            let mut raft = self.raft.lock()
+                .map_err(|_| Status::internal("Raft mutex poisoned"))?;
             let applied = raft.drain_applied();
             let revision = raft.commit_index();
-            let token = FencingToken { term, index };
-            let desired_state = {
-                let mut store = self.store.lock()
-                    .map_err(|_| Status::internal("cluster store mutex poisoned"))?;
-                for entry in &applied {
-                    for line in entry.payload.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
-                        let mutation: StateCommand = serde_json::from_slice(line)
-                            .map_err(|error| Status::data_loss(format!("decode applied command: {error}")))?;
-                        store.apply(mutation, entry.index);
-                    }
-                }
-                store.revision = store.revision.max(revision);
-                store.desired_state()
-            };
-            (applied, token, revision, desired_state)
+            let snapshot_state = raft.state_machine().to_vec();
+            let snapshot_index = raft.snapshot().last_included_index;
+            let last_applied = raft.last_applied();
+            if last_applied > snapshot_index {
+                raft.create_snapshot(last_applied, snapshot_state.clone())
+                    .map_err(|error| Status::internal(format!("persist committed state snapshot: {error}")))?;
+            }
+            (applied, revision, snapshot_state, snapshot_index, last_applied)
         };
-        let _ = applied;
-        let _ = revision;
+        let _ = snapshot_state;
+        let _ = snapshot_index;
+        let _ = last_applied;
+        let desired_state = {
+            let mut store = self.store.lock()
+                .map_err(|_| Status::internal("cluster store mutex poisoned"))?;
+            for entry in &applied {
+                for line in entry.payload.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
+                    let mutation: StateCommand = serde_json::from_slice(line)
+                        .map_err(|error| Status::data_loss(format!("decode applied command: {error}")))?;
+                    store.apply(mutation, entry.index);
+                }
+            }
+            store.revision = store.revision.max(revision);
+            store.desired_state()
+        };
         let _ = self.desired_updates.send(desired_state);
-        Ok(token)
-    }
-
-    fn read_index(&self, minimum: u64) -> Result<u64, Status> {
-        let context = self.read_context.fetch_add(1, Ordering::Relaxed);
-        let raft = self.raft.lock()
-            .map_err(|_| Status::internal("Raft mutex poisoned"))?;
-        if raft.role() != RaftRole::Leader {
-            return Err(Status::unavailable("linearizable read requires the current Raft leader"));
-        }
-        if !raft.log().is_empty() || raft.commit_index() > 0 {
-            let request = raft.read_index(context)
-                .map_err(|error| Status::unavailable(format!("ReadIndex unavailable: {error}")))?;
-            if request.commit_index < minimum {
-                return Err(Status::out_of_range("committed revision is below the requested minimum"));
-            }
-            // This API starts as a single-voter control-plane. Once peers are configured,
-            // the service must collect their same-term heartbeat acknowledgements before
-            // it may return; it deliberately does not pretend a local read is a quorum read.
-            if raft.quorum_size() != 1 {
-                return Err(Status::unavailable("peer heartbeat quorum transport is not configured"));
-            }
-            return Ok(request.commit_index);
-        }
-        Err(Status::unavailable("no committed current-term entry is available"))
+        Ok(FencingToken { term: expected_term, index: expected_index })
     }
 
     fn current_fence(&self) -> Result<FencingToken, Status> {
