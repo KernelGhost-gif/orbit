@@ -19,14 +19,11 @@
 
 ## Not verified
 
-- The privileged Alpine container gate is implemented in `crates/orbit-cli/tests/container_gate.rs` and runs only when `ORBIT_PRIVILEGED_TESTS=1`; its latest CI result is the authority for whether the gate passes.
-- Actual kernel seccomp enforcement, PID 1 behavior, signal forwarding under workload exit storms, or descriptor leak stress.
-- Namespace/user-map/cgroup/mount setup in a privileged test VM.
-- Veth/bridge/VXLAN setup, cluster DNS, or port forwarding.
-- Raft replication, linearizability, partitions, snapshots, or ReadIndex.
-- Three-agent registration and workload recovery.
-- An authenticated production dashboard.
-- ARM64 runtime behavior in hardware or QEMU.
+- Full malicious-workload escape certification, seccomp allow-list isolation, signal-forwarding stress under sustained process storms, and descriptor-leak stress.
+- Cross-node VXLAN tunnel traffic and a production cluster-wide DNS/IPAM registry.
+- Remote Raft RPC transport and multi-process network partition testing; the 50-seed Raft fault harness models message loss/duplication/reordering deterministically.
+- Dynamic Raft membership changes and lease/fencing enforcement across every control-plane mutation.
+- Full production gRPC control-plane/agent deployment and hardware ARM64 runtime behavior under adversarial workloads.
 
 ## Release policy
 
