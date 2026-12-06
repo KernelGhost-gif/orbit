@@ -334,3 +334,81 @@ fn sigkill_during_wal_replacement_keeps_the_previous_durable_segment() {
     assert!(directory.join(".raft.wal.rewrite.interrupted").exists());
     fs::remove_dir_all(directory).expect("cleanup WAL crash directory");
 }
+
+#[test]
+fn sigkill_three_node_leader_and_re_elect_from_surviving_quorum() {
+    let directory = root(9003);
+    fs::create_dir_all(&directory).expect("create three-node crash directory");
+    let executable = env!("CARGO_BIN_EXE_raft_crash_peer");
+    let mut child = Command::new(executable)
+        .arg(&directory)
+        .arg("cluster-leader")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn three-node leader process");
+    let output = child.stdout.take().expect("leader stdout");
+    let mut output = BufReader::new(output);
+    let mut ready = String::new();
+    output.read_line(&mut ready).expect("wait for committed leader command");
+    assert_eq!(ready.trim(), "READY");
+
+    child.kill().expect("SIGKILL the three-node leader");
+    let status = child.wait().expect("wait killed three-node leader");
+    assert!(!status.success(), "SIGKILL must terminate the leader process");
+
+    let mut b = RaftEngine::open(config("b", &["a", "c"], 102), &directory.join("b"), 5_000)
+        .expect("recover B after leader SIGKILL");
+    let mut c = RaftEngine::open(config("c", &["a", "b"], 103), &directory.join("c"), 5_000)
+        .expect("recover C after leader SIGKILL");
+    assert_eq!(b.last_log_index(), 2, "B must retain the durable command");
+    assert_eq!(b.log()[1].payload, b"durable-leader-command");
+    assert_eq!(c.last_log_index(), 1, "C retains the committed leader no-op prefix");
+
+    let pre_vote = b.begin_pre_vote(5_100).expect("B starts a new PreVote round");
+    let pre_vote_response = c.handle_pre_vote_request(&pre_vote, 5_100);
+    assert!(pre_vote_response.vote_granted, "C must grant the more up-to-date B log");
+    let vote_request = b.record_pre_vote_response(
+        "c",
+        pre_vote.prospective_term,
+        &pre_vote_response,
+        5_101,
+    ).expect("B records PreVote").expect("B obtains surviving quorum");
+    let vote_response = c.handle_request_vote(&vote_request, 5_102).expect("C handles B RequestVote");
+    assert!(b.record_vote_response("c", &vote_response, 5_103).expect("B records vote"));
+    assert_eq!(b.role(), RaftRole::Leader);
+    assert_eq!(b.current_term(), 2);
+
+    // B's new current-term no-op repairs C's shorter log and commits the old command.
+    let mut replicated = false;
+    for _ in 0..3 {
+        let request = b.append_entries_for("c", 128).expect("B sends AppendEntries");
+        let response = c.handle_append_entries(&request, 5_200).expect("C handles AppendEntries");
+        let success = response.success;
+        b.record_append_response("c", &response).expect("B records C progress");
+        if success {
+            replicated = true;
+            break;
+        }
+    }
+    assert!(replicated, "B must repair C's log using conflict backtracking");
+    let heartbeat = b.heartbeat_for("c").expect("B sends commit heartbeat");
+    let heartbeat_response = c.handle_append_entries(&heartbeat, 5_201).expect("C commits the new prefix");
+    assert!(heartbeat_response.success);
+    b.record_append_response("c", &heartbeat_response).expect("B records heartbeat ACK");
+
+    assert_eq!(b.commit_index(), b.last_log_index());
+    assert_eq!(c.commit_index(), b.commit_index());
+    assert_eq!(b.state_machine(), c.state_machine());
+    assert!(
+        b.state_machine().windows(b"durable-leader-command".len())
+            .any(|window| window == b"durable-leader-command"),
+        "surviving quorum must retain the pre-crash committed command"
+    );
+    let read = b.read_index(9).expect("new leader serves ReadIndex after committing its no-op");
+    assert_eq!(read.commit_index, b.commit_index());
+
+    drop(b);
+    drop(c);
+    fs::remove_dir_all(directory).expect("cleanup three-node crash directory");
+}
