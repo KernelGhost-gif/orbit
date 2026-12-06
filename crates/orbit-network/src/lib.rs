@@ -239,10 +239,10 @@ impl NetlinkRoute {
                 let message_sequence = u32::from_ne_bytes(
                     message[8..12].try_into().map_err(|_| NetlinkError::ShortMessage)?,
                 );
-                if message_sequence == sequence {
-                    if let Some(0) = parse_netlink_ack(&message[..message_length])? {
-                        return Ok(());
-                    }
+                if message_sequence == sequence
+                    && let Some(0) = parse_netlink_ack(&message[..message_length])?
+                {
+                    return Ok(());
                 }
                 offset += align4(message_length);
             }
