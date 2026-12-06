@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command as TokioCommand};
 use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex};
@@ -1068,10 +1068,20 @@ fn default_cpu() -> u64 { 1000 }
 fn default_memory() -> u64 { 256 * 1024 * 1024 }
 fn default_pids() -> u64 { 128 }
 
+#[derive(Default)]
+struct AgentLeaseState {
+    fencing: Option<FencingToken>,
+    expires_at: Option<Instant>,
+    fenced: bool,
+}
+
 #[derive(Clone)]
 pub struct AgentRpc {
+    node_id: String,
     store: Arc<Mutex<NodeStore>>,
     children: Arc<AsyncMutex<BTreeMap<String, Child>>>,
+    command_gate: Arc<AsyncMutex<()>>,
+    lease: Arc<AsyncMutex<AgentLeaseState>>,
     logs: broadcast::Sender<proto::LogEntry>,
     orbit_binary: String,
 }
@@ -1084,8 +1094,11 @@ impl AgentRpc {
         let store = NodeStore::open(path)?;
         let (logs, _) = broadcast::channel(512);
         Ok(Self {
+            node_id: std::env::var("ORBIT_NODE_ID").unwrap_or_else(|_| "orbit-agent".to_owned()),
             store: Arc::new(Mutex::new(store)),
             children: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            command_gate: Arc::new(AsyncMutex::new(())),
+            lease: Arc::new(AsyncMutex::new(AgentLeaseState::default())),
             logs,
             orbit_binary: std::env::var("ORBIT_CLI_BIN").unwrap_or_else(|_| "orbit".to_owned()),
         })
