@@ -419,12 +419,13 @@ fn supervise_workload(command: &[OsString]) -> io::Result<i32> {
             // SAFETY: kill(-1, sig) targets only processes permitted in this PID namespace.
             unsafe { libc::kill(-1, libc::SIGTERM); }
         }
-        if let Some(started) = termination_started {
-            if !sent_sigkill && started.elapsed() >= Duration::from_secs(2) {
-                // SAFETY: kill(-1, SIGKILL) is restricted to this PID namespace.
-                unsafe { libc::kill(-1, libc::SIGKILL); }
-                sent_sigkill = true;
-            }
+        if let Some(started) = termination_started
+            && !sent_sigkill
+            && started.elapsed() >= Duration::from_secs(2)
+        {
+            // SAFETY: kill(-1, SIGKILL) is restricted to this PID namespace.
+            unsafe { libc::kill(-1, libc::SIGKILL); }
+            sent_sigkill = true;
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -781,10 +782,10 @@ fn init_process(
                 libc::kill(child_pid, libc::SIGKILL);
             }
             let _ = waitpid_blocking(child_pid);
-            if let Some(network) = network.as_ref() {
-                if let Ok(route) = NetlinkRoute::open() {
-                    let _ = route.delete_link(&network.host_ifname);
-                }
+            if let Some(network) = network.as_ref()
+                && let Ok(route) = NetlinkRoute::open()
+            {
+                let _ = route.delete_link(&network.host_ifname);
             }
             FORWARD_TARGET.store(0, Ordering::Release);
             return Err(error);
