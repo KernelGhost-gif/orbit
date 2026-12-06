@@ -1508,17 +1508,11 @@ pub async fn serve_grpc(
     address: std::net::SocketAddr,
     state: ApiState,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let agent_state_path = std::env::var_os("ORBIT_AGENT_STATE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(".orbit-agent/agent.sqlite"));
-    let agent = AgentRpc::open(&agent_state_path)?;
-    agent.start_lease_monitor();
     state.start_driver();
     tonic::transport::Server::builder()
         .add_service(proto::consensus_server::ConsensusServer::new(ConsensusRpc::new(state.clone())))
         .add_service(proto::control_plane_server::ControlPlaneServer::new(ControlPlaneRpc::new(state.clone())))
         .add_service(proto::deployment_service_server::DeploymentServiceServer::new(DeploymentRpc::new(state.clone())))
-        .add_service(proto::agent_server::AgentServer::new(agent))
         .add_service(proto::telemetry_server::TelemetryServer::new(TelemetryRpc::new(state)))
         .serve(address)
         .await?;
