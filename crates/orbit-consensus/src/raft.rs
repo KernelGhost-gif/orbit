@@ -748,6 +748,8 @@ impl RaftEngine {
         heartbeat_success: bool,
     ) -> Result<Option<u64>, RaftError> {
         self.ensure_peer(peer)?;
+        let quorum = self.config.quorum();
+        let current_term = self.current_term;
         if response_term > self.current_term {
             self.become_follower(response_term, None)?;
             return Ok(None);
@@ -758,12 +760,12 @@ impl RaftEngine {
         let Some(read) = self.read_contexts.get_mut(&context) else {
             return Ok(None);
         };
-        if read.term != self.current_term {
+        if read.term != current_term {
             self.read_contexts.remove(&context);
             return Ok(None);
         }
         read.acknowledgements.insert(peer.to_owned());
-        let ready_index = if self.majority(read.acknowledgements.len()) {
+        let ready_index = if read.acknowledgements.len() >= quorum {
             Some(read.index)
         } else {
             None
@@ -1111,7 +1113,9 @@ fn write_snapshot_atomic(path: &Path, snapshot: &Snapshot) -> Result<(), RaftErr
 fn read_snapshot(path: &Path) -> Result<Option<Snapshot>, RaftError> {
     let mut bytes = Vec::new();
     match File::open(path) {
-        Ok(mut file) => file.read_to_end(&mut bytes)?,
+        Ok(mut file) => {
+            file.read_to_end(&mut bytes)?;
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     }
