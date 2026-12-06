@@ -126,10 +126,10 @@ async fn create_until_committed(
             if let Ok(revision) = create_deployment(addresses[&leader]).await {
                 return (leader, revision);
             }
-            if let Ok(Some((revision, workload))) = list_deployment(addresses[&leader]).await {
-                if workload.id == "api-failover-test" {
-                    return (leader, revision);
-                }
+            if let Ok(Some((revision, workload))) = list_deployment(addresses[&leader]).await
+                && workload.id == "api-failover-test"
+            {
+                return (leader, revision);
             }
         }
         sleep(Duration::from_millis(100)).await;
@@ -208,7 +208,7 @@ async fn three_real_control_plane_processes_replicate_and_fail_over_after_sigkil
         .map(|node| (node.id.clone(), node.grpc_address))
         .collect::<BTreeMap<_, _>>();
 
-    let result = async {
+    async {
         let (initial_leader, committed_revision) =
             create_until_committed(&addresses, Duration::from_secs(30)).await;
 
@@ -244,7 +244,7 @@ async fn three_real_control_plane_processes_replicate_and_fail_over_after_sigkil
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut follower_visible = false;
         while Instant::now() < deadline {
-            if verify_deployment(*follower_address, committed_revision).await {
+            if verify_local_deployment(*follower_address, committed_revision).await {
                 follower_visible = true;
                 break;
             }
@@ -257,5 +257,4 @@ async fn three_real_control_plane_processes_replicate_and_fail_over_after_sigkil
         stop_process(process).await;
     }
     let _ = std::fs::remove_dir_all(&root);
-    result;
 }
