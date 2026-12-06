@@ -205,7 +205,9 @@ impl ApiState {
                 if peers.contains_key(peer_id) || peer_id == node_id {
                     return Err(format!("duplicate/self Raft peer ID: {peer_id}").into());
                 }
-                let endpoint = Endpoint::from_shared(address.to_owned())?;
+                let endpoint = Endpoint::from_shared(address.to_owned())?
+                    .connect_timeout(Duration::from_millis(700))
+                    .timeout(Duration::from_millis(1_500));
                 peers.insert(peer_id.to_owned(), endpoint.connect_lazy());
             }
         }
@@ -324,6 +326,7 @@ impl ApiState {
         if leader {
             self.replicate_round().await;
         }
+        let _ = self.refresh_applied_state();
     }
 
     async fn replicate_round(&self) {
@@ -408,9 +411,12 @@ impl ApiState {
     }
 
     fn refresh_applied_state(&self) -> Result<(), Status> {
-        let (bytes, revision, snapshot_index, last_applied) = {
+        let (bytes, revision, current_revision) = {
             let mut raft = self.raft.lock()
                 .map_err(|_| Status::internal("Raft mutex poisoned"))?;
+            let current_revision = self.store.lock()
+                .map_err(|_| Status::internal("cluster store mutex poisoned"))?
+                .revision;
             let snapshot_index = raft.snapshot().last_included_index;
             let last_applied = raft.last_applied();
             if last_applied > snapshot_index {
@@ -419,10 +425,11 @@ impl ApiState {
                     .map_err(|error| Status::internal(format!("persist applied snapshot: {error}")))?;
             }
             let _ = raft.drain_applied();
-            (raft.state_machine().to_vec(), raft.commit_index(), snapshot_index, last_applied)
+            (raft.state_machine().to_vec(), raft.commit_index(), current_revision)
         };
-        let _ = snapshot_index;
-        let _ = last_applied;
+        if revision <= current_revision {
+            return Ok(());
+        }
         let rebuilt = ClusterStore::replay(&bytes, revision)?;
         let desired = rebuilt.desired_state();
         *self.store.lock()
