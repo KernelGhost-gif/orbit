@@ -36,8 +36,10 @@ impl Wal {
     pub fn records(&self) -> &[WalRecord] { &self.records }
     pub fn append(&mut self, term: u64, index: u64, payload: &[u8]) -> Result<(), WalError> {
         if payload.len() > MAX_RECORD_BYTES || payload.len() > u32::MAX as usize { return Err(WalError::TooLarge); }
-        if let Some(last) = self.records.last() {
-            if index <= last.index || term < last.term { return Err(WalError::Sequence); }
+        if let Some(last) = self.records.last()
+            && (index <= last.index || term < last.term)
+        {
+            return Err(WalError::Sequence);
         }
         let mut header = Vec::with_capacity(HEADER_LEN);
         header.extend_from_slice(&MAGIC);
