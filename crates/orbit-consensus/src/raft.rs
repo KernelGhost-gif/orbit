@@ -769,6 +769,10 @@ impl RaftEngine {
         Ok(ReadIndexRequest { term: self.current_term, context, commit_index: index })
     }
 
+    pub fn cancel_read_index(&mut self, context: u64) -> bool {
+        self.read_contexts.remove(&context).is_some()
+    }
+
     /// Call only after a same-term heartbeat/AppendEntries response from this peer succeeds.
     pub fn confirm_read_index(
         &mut self,
