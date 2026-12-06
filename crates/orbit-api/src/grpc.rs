@@ -516,7 +516,10 @@ impl ApiState {
                 StateCommand::UpsertDeployment(workload) => {
                     workload.fencing = FencingToken { term: expected_term, index: expected_index };
                 }
-                StateCommand::Heartbeat(_) | StateCommand::DeleteDeployment(_) | StateCommand::Observe(_) => {}
+                StateCommand::Heartbeat(node) => {
+                    node.fencing = FencingToken { term: expected_term, index: expected_index };
+                }
+                StateCommand::DeleteDeployment(_) | StateCommand::Observe(_) => {}
             }
             payload = serde_json::to_vec(&command)
                 .map_err(|error| Status::internal(format!("encode state command: {error}")))?;
