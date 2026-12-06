@@ -716,10 +716,13 @@ impl proto::consensus_server::Consensus for ConsensusRpc {
         request: Request<proto::AppendEntriesRequest>,
     ) -> Result<Response<proto::AppendEntriesReply>, Status> {
         let request = to_raft_append(request.into_inner())?;
-        let mut raft = self.state.raft.lock()
-            .map_err(|_| Status::internal("Raft mutex poisoned"))?;
-        let response = raft.handle_append_entries(&request, unix_time_ms())
-            .map_err(|error| Status::internal(format!("AppendEntries: {error}")))?;
+        let response = {
+            let mut raft = self.state.raft.lock()
+                .map_err(|_| Status::internal("Raft mutex poisoned"))?;
+            raft.handle_append_entries(&request, unix_time_ms())
+                .map_err(|error| Status::internal(format!("AppendEntries: {error}")))?
+        };
+        self.state.refresh_applied_state()?;
         Ok(Response::new(from_raft_append_response(response)))
     }
 
@@ -753,6 +756,7 @@ impl proto::consensus_server::Consensus for ConsensusRpc {
             next_offset = response.next_offset;
             if !accepted { break; }
         }
+        self.state.refresh_applied_state()?;
         Ok(Response::new(proto::SnapshotReply { term, accepted, next_offset }))
     }
 
@@ -1277,6 +1281,7 @@ pub async fn serve_grpc(
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(".orbit-agent/agent.sqlite"));
     let agent = AgentRpc::open(&agent_state_path)?;
+    state.start_driver();
     tonic::transport::Server::builder()
         .add_service(proto::consensus_server::ConsensusServer::new(ConsensusRpc::new(state.clone())))
         .add_service(proto::control_plane_server::ControlPlaneServer::new(ControlPlaneRpc::new(state.clone())))
