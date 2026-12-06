@@ -229,11 +229,12 @@ fn run_seed(seed: u64) {
 
     // ReadIndex is not served until a same-term quorum heartbeat ACK arrives.
     let read = b.read_index(seed).expect("B begins linearizable ReadIndex");
+    assert_eq!(read.commit_index, b.commit_index());
     let read_heartbeat = b.heartbeat_for("c").expect("ReadIndex heartbeat");
     let read_response = c.handle_append_entries(&read_heartbeat, local_time(6_200, rng.skew()))
         .expect("C confirms ReadIndex heartbeat");
-    assert_eq!(b.confirm_read_index("c", seed, read_response.term, read_response.success)
-        .expect("ReadIndex quorum"), Some(b.commit_index()));
+    assert_eq!(b.confirm_read_index("c", seed, read.term, read_response.success)
+        .expect("ReadIndex quorum"), Some(read.commit_index));
 
     // Snapshot and compact. Leave a torn temporary snapshot/WAL replacement file as if
     // power loss interrupted a rewrite before its atomic rename; restart must use old files.
@@ -244,7 +245,7 @@ fn run_seed(seed: u64) {
     let interrupted = directory.join("b").join(".raft.wal.rewrite.interrupted");
     fs::write(&interrupted, b"ORBW\x01\x02").expect("simulate torn temporary WAL rewrite");
     drop(b);
-    let mut b = RaftEngine::open(config("b", &["a", "c"], seed * 3 + 1), &directory.join("b"), 7_000)
+    let b = RaftEngine::open(config("b", &["a", "c"], seed * 3 + 1), &directory.join("b"), 7_000)
         .expect("restart B after WAL compaction crash");
     assert_eq!(b.snapshot().last_included_index, snapshot_index);
     assert_eq!(b.state_machine(), snapshot_state.as_slice());
