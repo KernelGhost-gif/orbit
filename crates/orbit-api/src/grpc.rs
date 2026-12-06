@@ -909,11 +909,12 @@ impl proto::agent_server::Agent for AgentRpc {
         validate_name(&request.workload_id, "workload ID")?;
         let mut logs = self.logs.subscribe();
         let workload_id = request.workload_id;
+        let since_unix_ms = request.since_unix_ms;
         let (sender, receiver) = mpsc::channel(32);
         tokio::spawn(async move {
             loop {
                 match logs.recv().await {
-                    Ok(entry) if entry.workload_id == workload_id && entry.timestamp_unix_ms >= request.since_unix_ms => {
+                    Ok(entry) if entry.workload_id == workload_id && entry.timestamp_unix_ms >= since_unix_ms => {
                         if sender.send(Ok(entry)).await.is_err() { break; }
                     }
                     Ok(_) => continue,
