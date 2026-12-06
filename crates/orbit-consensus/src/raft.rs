@@ -761,6 +761,9 @@ impl RaftEngine {
         let mut acknowledgements = HashSet::new();
         acknowledgements.insert(self.config.id.clone());
         let index = self.commit_index;
+        if self.majority(acknowledgements.len()) {
+            return Ok(ReadIndexRequest { term: self.current_term, context, commit_index: index });
+        }
         self.read_contexts.insert(context, ReadContext {
             term: self.current_term,
             index,
