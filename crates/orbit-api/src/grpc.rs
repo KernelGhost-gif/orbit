@@ -761,7 +761,7 @@ impl proto::consensus_server::Consensus for ConsensusRpc {
         request: Request<proto::ReadIndexRequest>,
     ) -> Result<Response<proto::ReadIndexReply>, Status> {
         let request = request.into_inner();
-        let index = self.state.read_index(request.minimum_index)?;
+        let index = self.state.read_index(request.minimum_index).await?;
         let raft = self.state.raft.lock()
             .map_err(|_| Status::internal("Raft mutex poisoned"))?;
         Ok(Response::new(proto::ReadIndexReply {
@@ -813,7 +813,7 @@ impl proto::control_plane_server::ControlPlane for ControlPlaneRpc {
             fencing: fence,
             last_seen_unix_ms: unix_time_ms(),
         };
-        let committed = self.state.persist(StateCommand::RegisterNode(node))?;
+        let committed = self.state.persist(StateCommand::RegisterNode(node)).await?;
         Ok(Response::new(proto::RegistrationReply {
             accepted: true,
             fencing_term: committed.term,
@@ -845,8 +845,8 @@ impl proto::control_plane_server::ControlPlane for ControlPlaneRpc {
             last_seen_unix_ms: unix_time_ms(),
             ..current
         };
-        let committed = self.state.persist(StateCommand::Heartbeat(node))?;
-        let revision = self.state.read_index(0)?;
+        let committed = self.state.persist(StateCommand::Heartbeat(node)).await?;
+        let revision = self.state.read_index(0).await?;
         Ok(Response::new(proto::HeartbeatReply {
             accepted: true,
             control_plane_revision: revision,
@@ -862,7 +862,7 @@ impl proto::control_plane_server::ControlPlane for ControlPlaneRpc {
     ) -> Result<Response<Self::WatchDesiredStateStream>, Status> {
         let request = request.into_inner();
         validate_name(&request.node_id, "node ID")?;
-        let _ = self.state.read_index(request.last_seen_revision)?;
+        let _ = self.state.read_index(request.last_seen_revision).await?;
         if self.state.node(&request.node_id)?.is_none() {
             return Err(Status::not_found("node is not registered"));
         }
@@ -913,7 +913,7 @@ impl proto::control_plane_server::ControlPlane for ControlPlaneRpc {
                 };
                 if received < current { continue; }
                 let failed = event.phase.eq_ignore_ascii_case("failed");
-                if state.persist(StateCommand::Observe(ObservedRecord::from(event.clone()))).is_err() {
+                if state.persist(StateCommand::Observe(ObservedRecord::from(event.clone()))).await.is_err() {
                     continue;
                 }
                 if failed {
@@ -963,8 +963,8 @@ impl proto::deployment_service_server::DeploymentService for DeploymentRpc {
         if self.state.deployment(&workload.id)?.is_some() {
             return Err(Status::already_exists("deployment already exists"));
         }
-        let token = self.state.persist(StateCommand::UpsertDeployment(workload.clone()))?;
-        let revision = self.state.read_index(0)?;
+        let token = self.state.persist(StateCommand::UpsertDeployment(workload.clone())).await?;
+        let revision = self.state.read_index(0).await?;
         let mut value = workload;
         value.fencing = token;
         Ok(Response::new(Self::reply(revision, Some(value), String::new())))
@@ -980,8 +980,8 @@ impl proto::deployment_service_server::DeploymentService for DeploymentRpc {
         if self.state.deployment(&workload.id)?.is_none() {
             return Err(Status::not_found("deployment does not exist"));
         }
-        let token = self.state.persist(StateCommand::UpsertDeployment(workload.clone()))?;
-        let revision = self.state.read_index(0)?;
+        let token = self.state.persist(StateCommand::UpsertDeployment(workload.clone())).await?;
+        let revision = self.state.read_index(0).await?;
         let mut value = workload;
         value.fencing = token;
         Ok(Response::new(Self::reply(revision, Some(value), String::new())))
@@ -993,12 +993,12 @@ impl proto::deployment_service_server::DeploymentService for DeploymentRpc {
     ) -> Result<Response<proto::DeleteDeploymentReply>, Status> {
         let request = request.into_inner();
         validate_name(&request.workload_id, "workload ID")?;
-        let _ = self.state.read_index(request.expected_revision)?;
+        let _ = self.state.read_index(request.expected_revision).await?;
         if self.state.deployment(&request.workload_id)?.is_none() {
             return Err(Status::not_found("deployment does not exist"));
         }
-        self.state.persist(StateCommand::DeleteDeployment(request.workload_id))?;
-        let revision = self.state.read_index(0)?;
+        self.state.persist(StateCommand::DeleteDeployment(request.workload_id)).await?;
+        let revision = self.state.read_index(0).await?;
         Ok(Response::new(proto::DeleteDeploymentReply {
             deleted: true,
             revision,
@@ -1012,7 +1012,7 @@ impl proto::deployment_service_server::DeploymentService for DeploymentRpc {
     ) -> Result<Response<proto::DeploymentReply>, Status> {
         let id = request.into_inner().workload_id;
         validate_name(&id, "workload ID")?;
-        let revision = self.state.read_index(0)?;
+        let revision = self.state.read_index(0).await?;
         Ok(Response::new(Self::reply(revision, self.state.deployment(&id)?, String::new())))
     }
 
@@ -1021,7 +1021,7 @@ impl proto::deployment_service_server::DeploymentService for DeploymentRpc {
         request: Request<proto::ListDeploymentsRequest>,
     ) -> Result<Response<proto::DeploymentList>, Status> {
         let minimum = request.into_inner().minimum_revision;
-        let revision = self.state.read_index(minimum)?;
+        let revision = self.state.read_index(minimum).await?;
         Ok(Response::new(proto::DeploymentList {
             revision,
             workloads: self.state.deployments()?.iter().map(WorkloadRecord::to_proto).collect(),
