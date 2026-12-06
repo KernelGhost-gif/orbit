@@ -237,6 +237,261 @@ impl ApiState {
         Self::open(&path)
     }
 
+    pub fn start_driver(&self) {
+        if self.peers.is_empty() {
+            return;
+        }
+        let state = self.clone();
+        tokio::spawn(async move {
+            let mut timer = tokio::time::interval(Duration::from_millis(40));
+            loop {
+                timer.tick().await;
+                state.drive_consensus_once().await;
+            }
+        });
+    }
+
+    async fn drive_consensus_once(&self) {
+        let pre_vote = {
+            let mut raft = match self.raft.lock() {
+                Ok(raft) => raft,
+                Err(_) => return,
+            };
+            match raft.tick(unix_time_ms()) {
+                Ok(request) => request,
+                Err(_) => None,
+            }
+        };
+
+        if let Some(request) = pre_vote {
+            let mut election = None;
+            for (peer, channel) in self.peers.iter() {
+                let mut client = proto::consensus_client::ConsensusClient::new(channel.clone());
+                let response = client.request_vote(Request::new(proto::VoteRequest {
+                    term: request.prospective_term,
+                    candidate_id: request.candidate_id.clone(),
+                    last_log_index: request.last_log_index,
+                    last_log_term: request.last_log_term,
+                    pre_vote: true,
+                })).await;
+                let Ok(response) = response else { continue; };
+                let response = response.into_inner();
+                let result = match self.raft.lock() {
+                    Ok(mut raft) => raft.record_pre_vote_response(
+                        peer,
+                        request.prospective_term,
+                        &orbit_consensus::PreVoteResponse {
+                            term: response.term,
+                            vote_granted: response.vote_granted,
+                        },
+                        unix_time_ms(),
+                    ),
+                    Err(_) => return,
+                };
+                if let Ok(Some(vote_request)) = result {
+                    election = Some(vote_request);
+                    break;
+                }
+            }
+
+            if let Some(vote_request) = election {
+                for (peer, channel) in self.peers.iter() {
+                    let mut client = proto::consensus_client::ConsensusClient::new(channel.clone());
+                    let response = client.request_vote(Request::new(proto::VoteRequest {
+                        term: vote_request.term,
+                        candidate_id: vote_request.candidate_id.clone(),
+                        last_log_index: vote_request.last_log_index,
+                        last_log_term: vote_request.last_log_term,
+                        pre_vote: false,
+                    })).await;
+                    let Ok(response) = response else { continue; };
+                    let response = response.into_inner();
+                    if let Ok(mut raft) = self.raft.lock() {
+                        let _ = raft.record_vote_response(
+                            peer,
+                            &orbit_consensus::RequestVoteResponse {
+                                term: response.term,
+                                vote_granted: response.vote_granted,
+                            },
+                            unix_time_ms(),
+                        );
+                    }
+                }
+            }
+        }
+
+        let leader = self.raft.lock().map(|raft| raft.role() == RaftRole::Leader).unwrap_or(false);
+        if leader {
+            self.replicate_round().await;
+        }
+    }
+
+    async fn replicate_round(&self) {
+        for (peer, channel) in self.peers.iter() {
+            let request = {
+                let raft = match self.raft.lock() {
+                    Ok(raft) => raft,
+                    Err(_) => return,
+                };
+                raft.append_entries_for(peer, 128)
+            };
+
+            match request {
+                Ok(request) => {
+                    let wire = proto::AppendEntriesRequest {
+                        term: request.term,
+                        leader_id: request.leader_id,
+                        previous_log_index: request.previous_log_index,
+                        previous_log_term: request.previous_log_term,
+                        entries: request.entries.into_iter().map(|entry| proto::LogEntry {
+                            term: entry.term,
+                            index: entry.index,
+                            crc32: crc32fast::hash(&entry.payload),
+                            command: entry.payload,
+                            workload_id: String::new(),
+                            timestamp_unix_ms: 0,
+                        }).collect(),
+                        leader_commit: request.leader_commit,
+                    };
+                    let mut client = proto::consensus_client::ConsensusClient::new(channel.clone());
+                    let Ok(response) = client.append_entries(Request::new(wire)).await else { continue; };
+                    let response = response.into_inner();
+                    if let Ok(mut raft) = self.raft.lock() {
+                        let _ = raft.record_append_response(
+                            peer,
+                            &orbit_consensus::AppendEntriesResponse {
+                                term: response.term,
+                                success: response.success,
+                                match_index: response.match_index,
+                                conflict_index: response.conflict_index,
+                                conflict_term: response.conflict_term,
+                            },
+                        );
+                    }
+                }
+                Err(orbit_consensus::RaftError::InvalidSnapshot(_)) => {
+                    let snapshot = {
+                        let raft = match self.raft.lock() {
+                            Ok(raft) => raft,
+                            Err(_) => return,
+                        };
+                        let snapshot = raft.snapshot();
+                        let chunks = match raft.snapshot_chunks(0, 64 * 1024) {
+                            Ok(chunks) => chunks,
+                            Err(_) => continue,
+                        };
+                        (raft.id().to_owned(), snapshot.last_included_index, chunks)
+                    };
+                    let (leader_id, last_included_index, chunks) = snapshot;
+                    let wire_chunks = chunks.into_iter().map(|chunk| Ok(proto::SnapshotChunk {
+                        term: chunk.term,
+                        last_included_index: chunk.last_included_index,
+                        last_included_term: chunk.last_included_term,
+                        offset: chunk.offset,
+                        data: chunk.data,
+                        done: chunk.done,
+                        total_length: chunk.total_length,
+                        checksum: chunk.checksum,
+                        leader_id: leader_id.clone(),
+                    }));
+                    let mut client = proto::consensus_client::ConsensusClient::new(channel.clone());
+                    let Ok(response) = client.install_snapshot(tokio_stream::iter(wire_chunks)).await else { continue; };
+                    if response.into_inner().accepted {
+                        if let Ok(mut raft) = self.raft.lock() {
+                            let _ = raft.record_snapshot_response(peer, last_included_index);
+                        }
+                    }
+                }
+                Err(_) => continue,
+            }
+        }
+    }
+
+    fn refresh_applied_state(&self) -> Result<(), Status> {
+        let (bytes, revision, snapshot_index, last_applied) = {
+            let mut raft = self.raft.lock()
+                .map_err(|_| Status::internal("Raft mutex poisoned"))?;
+            let snapshot_index = raft.snapshot().last_included_index;
+            let last_applied = raft.last_applied();
+            if last_applied > snapshot_index {
+                let state = raft.state_machine().to_vec();
+                raft.create_snapshot(last_applied, state)
+                    .map_err(|error| Status::internal(format!("persist applied snapshot: {error}")))?;
+            }
+            (raft.state_machine().to_vec(), raft.commit_index(), snapshot_index, last_applied)
+        };
+        let _ = snapshot_index;
+        let _ = last_applied;
+        let rebuilt = ClusterStore::replay(&bytes, revision)?;
+        let desired = rebuilt.desired_state();
+        *self.store.lock()
+            .map_err(|_| Status::internal("cluster store mutex poisoned"))? = rebuilt;
+        let _ = self.desired_updates.send(desired);
+        Ok(())
+    }
+
+    async fn read_index(&self, minimum: u64) -> Result<u64, Status> {
+        let context = self.read_context.fetch_add(1, Ordering::Relaxed);
+        let request = {
+            let raft = self.raft.lock()
+                .map_err(|_| Status::internal("Raft mutex poisoned"))?;
+            if raft.role() != RaftRole::Leader {
+                return Err(Status::unavailable("linearizable read requires the current Raft leader"));
+            }
+            raft.read_index(context)
+                .map_err(|error| Status::unavailable(format!("ReadIndex unavailable: {error}")))?
+        };
+        if request.commit_index < minimum {
+            return Err(Status::out_of_range("committed revision is below the requested minimum"));
+        }
+        if self.peers.is_empty() {
+            let raft = self.raft.lock()
+                .map_err(|_| Status::internal("Raft mutex poisoned"))?;
+            if raft.quorum_size() == 1 {
+                return Ok(request.commit_index);
+            }
+            return Err(Status::unavailable("no remote voters are configured"));
+        }
+
+        for (peer, channel) in self.peers.iter() {
+            let heartbeat = {
+                let raft = self.raft.lock()
+                    .map_err(|_| Status::internal("Raft mutex poisoned"))?;
+                raft.heartbeat_for(peer)
+                    .map_err(|error| Status::unavailable(format!("ReadIndex heartbeat: {error}")))?
+            };
+            let wire = proto::AppendEntriesRequest {
+                term: heartbeat.term,
+                leader_id: heartbeat.leader_id,
+                previous_log_index: heartbeat.previous_log_index,
+                previous_log_term: heartbeat.previous_log_term,
+                entries: Vec::new(),
+                leader_commit: heartbeat.leader_commit,
+            };
+            let mut client = proto::consensus_client::ConsensusClient::new(channel.clone());
+            let Ok(response) = client.append_entries(Request::new(wire)).await else { continue; };
+            let response = response.into_inner();
+            let confirmed = {
+                let mut raft = self.raft.lock()
+                    .map_err(|_| Status::internal("Raft mutex poisoned"))?;
+                let append = orbit_consensus::AppendEntriesResponse {
+                    term: response.term,
+                    success: response.success,
+                    match_index: response.match_index,
+                    conflict_index: response.conflict_index,
+                    conflict_term: response.conflict_term,
+                };
+                let _ = raft.record_append_response(peer, &append);
+                raft.confirm_read_index(peer, context, response.term, response.success)
+                    .map_err(|error| Status::unavailable(format!("ReadIndex quorum: {error}")))?
+            };
+            if let Some(index) = confirmed {
+                return Ok(index);
+            }
+        }
+        Err(Status::unavailable("ReadIndex did not receive a same-term majority heartbeat acknowledgement"))
+    }
+
     fn persist(&self, command: StateCommand) -> Result<FencingToken, Status> {
         let mut payload = serde_json::to_vec(&command)
             .map_err(|error| Status::internal(format!("encode state command: {error}")))?;
