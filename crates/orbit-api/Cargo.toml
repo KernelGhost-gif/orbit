@@ -19,7 +19,6 @@ libc.workspace = true
 orbit-core = { path = "../orbit-core" }
 orbit-consensus = { path = "../orbit-consensus" }
 orbit-agent = { path = "../orbit-agent" }
-orbit-control-plane = { path = "../orbit-control-plane" }
 
 [build-dependencies]
 tonic-prost-build = "0.14.9"
