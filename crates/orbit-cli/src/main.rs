@@ -95,7 +95,7 @@ enum Command {
         workload_id: String,
         #[arg(long, default_value_t = 0)]
         since_unix_ms: u64,
-        #[arg(long, default_value = "http://127.0.0.1:9090")]
+        #[arg(long, default_value = "http://127.0.0.1:9091")]
         server: String,
     },
     #[command(name = "__orbit-init", hide = true)]
