@@ -1116,10 +1116,12 @@ impl AgentRpc {
     pub fn start_lease_monitor(&self) {
         let children = self.children.clone();
         let lease = self.lease.clone();
+        let command_gate = self.command_gate.clone();
         tokio::spawn(async move {
             let mut timer = tokio::time::interval(Duration::from_millis(250));
             loop {
                 timer.tick().await;
+                let _command_guard = command_gate.lock().await;
                 let expired = {
                     let mut state = lease.lock().await;
                     let expired = !state.fenced
@@ -1142,10 +1144,11 @@ impl AgentRpc {
         });
     }
 
-    async fn renew_lease(
+    async fn apply_lease_renewal(
         &self,
         renewal: proto::AgentLeaseRenewal,
     ) -> Result<proto::AgentLeaseReply, Status> {
+        let _command_guard = self.command_gate.lock().await;
         validate_name(&renewal.node_id, "node ID")?;
         if renewal.node_id != self.node_id {
             return Err(Status::failed_precondition("lease renewal targets a different node"));
@@ -1207,7 +1210,7 @@ impl AgentRpc {
         let mut child = TokioCommand::new(&self.orbit_binary)
             .arg("run")
             .arg("--cpu")
-            .arg(format!("{}.{}", specification.cpu_millis / 1000, (specification.cpu_millis % 1000) / 100))
+            .arg(format!("{}.{:03}", specification.cpu_millis / 1000, specification.cpu_millis % 1000))
             .arg("--memory")
             .arg(specification.memory_bytes.to_string())
             .arg("--pids")
@@ -1265,10 +1268,19 @@ where
 impl proto::agent_server::Agent for AgentRpc {
     type StreamLogsStream = BoxStream<proto::LogEntry>;
 
+    async fn renew_lease(
+        &self,
+        request: Request<proto::AgentLeaseRenewal>,
+    ) -> Result<Response<proto::AgentLeaseReply>, Status> {
+        let reply = self.apply_lease_renewal(request.into_inner()).await?;
+        Ok(Response::new(reply))
+    }
+
     async fn execute(
         &self,
         request: Request<proto::ControlCommand>,
     ) -> Result<Response<proto::CommandResult>, Status> {
+        let _command_guard = self.command_gate.lock().await;
         let command = request.into_inner();
         validate_name(&command.command_id, "command ID")?;
         validate_name(&command.workload_id, "workload ID")?;
@@ -1279,6 +1291,70 @@ impl proto::agent_server::Agent for AgentRpc {
             term: command.fencing_term,
             index: command.fencing_index,
         };
+        let start_specification = match command.action.as_str() {
+            "start" | "run" | "restart" => Some(
+                serde_json::from_slice::<StartWorkload>(&command.payload)
+                    .map_err(|error| Status::invalid_argument(format!("invalid workload payload: {error}")))?,
+            ),
+            "stop" | "kill" => None,
+            action => return Err(Status::invalid_argument(format!("unsupported container action: {action}"))),
+        };
+
+        let (lease_fence, lease_expired) = {
+            let mut lease = self.lease.lock().await;
+            let expired = lease.fenced
+                || lease.expires_at.is_none_or(|deadline| deadline <= Instant::now());
+            if expired {
+                lease.fenced = true;
+                lease.expires_at = None;
+            }
+            (lease.fencing, expired)
+        };
+        if lease_expired {
+            self.terminate_all().await;
+            return Err(Status::failed_precondition("agent heartbeat lease expired; workloads were fenced"));
+        }
+        let current_lease = lease_fence
+            .ok_or_else(|| Status::failed_precondition("agent has no active control-plane lease"))?;
+        if token < current_lease {
+            return Err(Status::failed_precondition("command carries a stale control-plane fencing epoch"));
+        }
+
+        if token.term > current_lease.term {
+            let expiry = {
+                let mut lease = self.lease.lock().await;
+                let expiry = lease.expires_at;
+                lease.fenced = true;
+                lease.expires_at = None;
+                expiry
+            };
+            // A higher Raft term means the old controller has been superseded.
+            // Kill every local workload before adopting the new controller term.
+            self.terminate_all().await;
+            let mut lease = self.lease.lock().await;
+            if expiry.is_none_or(|deadline| deadline <= Instant::now()) {
+                lease.fenced = true;
+                return Err(Status::failed_precondition("agent lease expired during term transition"));
+            }
+            lease.fencing = Some(token);
+            lease.expires_at = expiry;
+            lease.fenced = false;
+        } else if token > current_lease {
+            self.lease.lock().await.fencing = Some(token);
+        }
+
+        let existing = self.store.lock()
+            .map_err(|_| Status::internal("agent store mutex poisoned"))?
+            .current_fence(&command.workload_id)
+            .map_err(|error| Status::internal(format!("read workload fence: {error}")))?;
+        if existing.is_some_and(|current| token <= current) {
+            return Err(Status::failed_precondition("workload command carries a stale or duplicate fence"));
+        }
+        if existing.is_some() {
+            // Terminate the previous generation before persisting the replacement
+            // token, so no stale process can outlive its fencing lock.
+            self.terminate(&command.workload_id).await?;
+        }
         self.store.lock()
             .map_err(|_| Status::internal("agent store mutex poisoned"))?
             .apply_fence(&command.workload_id, token)
@@ -1286,18 +1362,16 @@ impl proto::agent_server::Agent for AgentRpc {
 
         let result = match command.action.as_str() {
             "start" | "run" | "restart" => {
-                let specification: StartWorkload = serde_json::from_slice(&command.payload)
-                    .map_err(|error| Status::invalid_argument(format!("invalid workload payload: {error}")))?;
-                self.start(&command.workload_id, specification).await
+                self.start(&command.workload_id, start_specification.expect("validated start payload")).await
             }
             "stop" | "kill" => self.terminate(&command.workload_id).await,
-            action => Err(Status::invalid_argument(format!("unsupported container action: {action}"))),
+            _ => unreachable!("action was validated above"),
         };
         match result {
             Ok(()) => Ok(Response::new(proto::CommandResult {
                 command_id: command.command_id,
                 success: true,
-                detail: "fencing epoch accepted and runtime action completed".to_owned(),
+                detail: "active lease and committed fencing epoch accepted; runtime action completed".to_owned(),
             })),
             Err(error) => Ok(Response::new(proto::CommandResult {
                 command_id: command.command_id,
