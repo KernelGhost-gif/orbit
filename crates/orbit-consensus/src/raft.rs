@@ -368,12 +368,16 @@ impl RaftEngine {
         self.pre_votes.clear();
         self.pre_votes.insert(self.config.id.clone());
         self.reset_election_deadline(now_ms);
-        Ok(PreVoteRequest {
+        let request = PreVoteRequest {
             prospective_term: self.election_round_term,
             candidate_id: self.config.id.clone(),
             last_log_index: self.last_log_index(),
             last_log_term: self.last_log_term(),
-        })
+        };
+        if self.majority(self.pre_votes.len()) {
+            self.start_election(now_ms)?;
+        }
+        Ok(request)
     }
 
     pub fn handle_pre_vote_request(&self, request: &PreVoteRequest, now_ms: u64) -> PreVoteResponse {
@@ -727,6 +731,11 @@ impl RaftEngine {
         if self.role != RaftRole::Leader {
             return Err(RaftError::NotLeader);
         }
+        // Raft requires a leader to commit an entry from its own term before
+        // using quorum heartbeats to serve linearizable reads.
+        if self.term_at(self.commit_index) != Some(self.current_term) {
+            return Err(RaftError::NotCommitted);
+        }
         let mut acknowledgements = HashSet::new();
         acknowledgements.insert(self.config.id.clone());
         let index = self.commit_index;
@@ -776,7 +785,7 @@ impl RaftEngine {
     }
 
     pub fn fencing_token(&self, index: u64) -> Result<FencingToken, RaftError> {
-        if index > self.commit_index {
+        if index == 0 || index > self.commit_index {
             return Err(RaftError::NotCommitted);
         }
         let term = self.term_at(index).ok_or(RaftError::NotCommitted)?;
@@ -1174,6 +1183,42 @@ mod tests {
         let response_c = c.handle_append_entries(&req_c, now).expect("replicate leader no-op");
         a.record_append_response("b", &response_b).expect("ack");
         a.record_append_response("c", &response_c).expect("ack");
+    }
+
+
+    #[test]
+    fn read_index_waits_for_a_committed_current_term_entry() {
+        let root = test_dir("read-ready");
+        let mut a = RaftEngine::open(config("a", &["b", "c"], 41), &root.join("a"), 0).expect("A");
+        let mut b = RaftEngine::open(config("b", &["a", "c"], 42), &root.join("b"), 0).expect("B");
+        let pre = a.begin_pre_vote(1_000).expect("PreVote");
+        let pre_response = b.handle_pre_vote_request(&pre, 1_000);
+        let vote = a.record_pre_vote_response("b", pre.prospective_term, &pre_response, 1_000)
+            .expect("record PreVote").expect("PreVote quorum");
+        let vote_response = b.handle_request_vote(&vote, 1_001).expect("RequestVote");
+        assert!(a.record_vote_response("b", &vote_response, 1_001).expect("record vote"));
+        assert_eq!(a.role(), RaftRole::Leader);
+        assert!(matches!(a.read_index(1), Err(RaftError::NotCommitted)));
+
+        let append = a.append_entries_for("b", 128).expect("leader no-op");
+        let response = b.handle_append_entries(&append, 1_100).expect("B accepts leader no-op");
+        a.record_append_response("b", &response).expect("leader no-op reaches quorum");
+        assert!(a.commit_index() > 0);
+        assert!(a.read_index(2).is_ok());
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn single_member_prevote_election_completes_without_remote_messages() {
+        let root = test_dir("single-member");
+        let mut node = RaftEngine::open(config("solo", &[], 99), &root, 0).expect("open single member");
+        let _request = node.begin_pre_vote(1_000).expect("start PreVote");
+        assert_eq!(node.role(), RaftRole::Leader);
+        assert_eq!(node.current_term(), 1);
+        assert_eq!(node.commit_index(), 1, "single-node leader commits its current-term no-op");
+        assert_eq!(node.read_index(7).expect("single-member ReadIndex").commit_index, 1);
+        assert!(matches!(node.fencing_token(0), Err(RaftError::NotCommitted)));
+        fs::remove_dir_all(root).expect("cleanup");
     }
 
     #[test]
