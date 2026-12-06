@@ -1547,3 +1547,121 @@ pub async fn serve_grpc(
         .await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod agent_lease_tests {
+    use super::*;
+    use std::time::UNIX_EPOCH;
+
+    fn temporary_state(name: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "orbit-agent-{name}-{}-{nonce:x}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).expect("create agent state directory");
+        root.join("agent.sqlite")
+    }
+
+    async fn add_sleep_child(agent: &AgentRpc, workload_id: &str) {
+        let child = TokioCommand::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn managed test workload");
+        agent.children.lock().await.insert(workload_id.to_owned(), child);
+    }
+
+    #[tokio::test]
+    async fn expired_lease_kills_all_managed_workloads_and_rejects_same_epoch() {
+        let database = temporary_state("lease-expiry");
+        let agent = AgentRpc::open(&database).expect("open agent");
+        agent.start_lease_monitor();
+        add_sleep_child(&agent, "workload-a").await;
+        add_sleep_child(&agent, "workload-b").await;
+
+        let token = FencingToken { term: 4, index: 12 };
+        let renewal = proto::AgentLeaseRenewal {
+            node_id: agent.node_id.clone(),
+            fencing_term: token.term,
+            fencing_index: token.index,
+            lease_duration_ms: 1_000,
+        };
+        let accepted = agent.apply_lease_renewal(renewal.clone()).await.expect("initial lease");
+        assert!(accepted.accepted);
+        assert_eq!(agent.children.lock().await.len(), 2);
+
+        tokio::time::sleep(Duration::from_millis(1_600)).await;
+        assert!(agent.children.lock().await.is_empty(), "lease expiry must kill and reap every child");
+
+        let renewed = agent.apply_lease_renewal(renewal).await;
+        assert!(renewed.is_err(), "an expired lease must require a newer committed epoch");
+        let lease = agent.lease.lock().await;
+        assert!(lease.fenced);
+        assert!(lease.expires_at.is_none());
+        drop(lease);
+        drop(agent);
+        let _ = fs::remove_file(&database);
+        if let Some(parent) = database.parent() {
+            let _ = fs::remove_dir_all(parent);
+        }
+    }
+
+    #[tokio::test]
+    async fn higher_workload_fence_reaps_old_process_before_accepting_command() {
+        let database = temporary_state("workload-fence");
+        let agent = AgentRpc::open(&database).expect("open agent");
+        let initial = FencingToken { term: 3, index: 20 };
+        agent.apply_lease_renewal(proto::AgentLeaseRenewal {
+            node_id: agent.node_id.clone(),
+            fencing_term: initial.term,
+            fencing_index: initial.index,
+            lease_duration_ms: 15_000,
+        }).await.expect("initial lease");
+        agent.store.lock().expect("agent store lock")
+            .apply_fence("api", initial)
+            .expect("persist original workload fence");
+        add_sleep_child(&agent, "api").await;
+
+        let command = proto::ControlCommand {
+            command_id: "stop-api-generation-21".to_owned(),
+            workload_id: "api".to_owned(),
+            action: "stop".to_owned(),
+            fencing_term: 3,
+            fencing_index: 21,
+            payload: Vec::new(),
+        };
+        let result = <AgentRpc as proto::agent_server::Agent>::execute(
+            &agent,
+            Request::new(command),
+        ).await.expect("execute newer-fenced stop").into_inner();
+        assert!(result.success, "new generation command must succeed: {}", result.detail);
+        assert!(agent.children.lock().await.is_empty(), "old process must be gone before newer fence takes effect");
+        assert_eq!(
+            agent.store.lock().expect("agent store lock").current_fence("api").expect("read fence"),
+            Some(FencingToken { term: 3, index: 21 })
+        );
+
+        let stale = proto::ControlCommand {
+            command_id: "stale-api-generation-20".to_owned(),
+            workload_id: "api".to_owned(),
+            action: "stop".to_owned(),
+            fencing_term: 3,
+            fencing_index: 20,
+            payload: Vec::new(),
+        };
+        let rejected = <AgentRpc as proto::agent_server::Agent>::execute(
+            &agent,
+            Request::new(stale),
+        ).await.expect_err("stale workload command must be rejected");
+        assert_eq!(rejected.code(), tonic::Code::FailedPrecondition);
+        drop(agent);
+        let _ = fs::remove_file(&database);
+        if let Some(parent) = database.parent() {
+            let _ = fs::remove_dir_all(parent);
+        }
+    }
+}
