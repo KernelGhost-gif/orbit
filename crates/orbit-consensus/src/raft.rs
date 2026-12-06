@@ -63,7 +63,7 @@ impl RaftConfig {
         if members.len() != self.peers.len() {
             return Err(RaftError::InvalidConfig("duplicate peer ID".to_owned()));
         }
-        if (self.peers.len() + 1) % 2 == 0 {
+        if (self.peers.len() + 1).is_multiple_of(2) {
             return Err(RaftError::InvalidConfig("voting membership must be odd".to_owned()));
         }
         if self.election_timeout_min_ms == 0
