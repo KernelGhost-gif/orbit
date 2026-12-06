@@ -16,7 +16,7 @@ tokio = { version = "1.43.0", features = ["rt-multi-thread", "macros", "net", "s
 tonic = { version = "0.14.9", features = ["transport"] }
 tonic-prost = "0.14.9"
 prost = "0.14.4"
-tokio-stream = { version = "0.1.16", features = ["net"] }
+tokio-stream = { version = "0.1.16", features = ["net", "sync"] }
 futures-util = "0.3.31"
 axum = { version = "0.8.1", features = ["ws"] }
 rusqlite = { version = "0.33.0", features = ["bundled"] }
