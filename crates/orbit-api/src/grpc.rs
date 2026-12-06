@@ -915,23 +915,39 @@ impl proto::control_plane_server::ControlPlane for ControlPlaneRpc {
                     term: event.fencing_term,
                     index: event.fencing_index,
                 };
-                let current = match state.current_fence() {
+                if received.term == 0 || received.index == 0 {
+                    continue;
+                }
+                let workload = match state.deployment(&event.workload_id) {
+                    Ok(Some(workload)) => workload,
+                    _ => continue,
+                };
+                if received < workload.fencing {
+                    continue;
+                }
+                let failed = event.phase.eq_ignore_ascii_case("failed");
+                let committed = match state.persist(StateCommand::Observe(ObservedRecord::from(event.clone()))).await {
                     Ok(token) => token,
                     Err(_) => continue,
                 };
-                if received < current { continue; }
-                let failed = event.phase.eq_ignore_ascii_case("failed");
-                if state.persist(StateCommand::Observe(ObservedRecord::from(event.clone()))).await.is_err() {
-                    continue;
-                }
                 if failed {
+                    let payload = match serde_json::to_vec(&StartWorkload {
+                        image: workload.image,
+                        command: default_command(),
+                        cpu_millis: workload.cpu_millis,
+                        memory_bytes: workload.memory_bytes,
+                        pids_max: default_pids(),
+                    }) {
+                        Ok(payload) => payload,
+                        Err(_) => continue,
+                    };
                     let command = proto::ControlCommand {
-                        command_id: format!("restart-{}-{}", event.workload_id, event.fencing_index),
+                        command_id: format!("restart-{}-{}", event.workload_id, committed.index),
                         workload_id: event.workload_id,
                         action: "restart".to_owned(),
-                        fencing_term: current.term,
-                        fencing_index: current.index.saturating_add(1),
-                        payload: Vec::new(),
+                        fencing_term: committed.term,
+                        fencing_index: committed.index,
+                        payload,
                     };
                     if sender.send(Ok(command)).await.is_err() { break; }
                 }
@@ -1037,7 +1053,7 @@ impl proto::deployment_service_server::DeploymentService for DeploymentRpc {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct StartWorkload {
     image: String,
     #[serde(default = "default_command")]
