@@ -617,6 +617,32 @@ impl ApiState {
     }
 }
 
+async fn renew_agent_lease(
+    address: &str,
+    node_id: &str,
+    fencing: FencingToken,
+) -> Result<(), Status> {
+    let endpoint = Endpoint::from_shared(address.to_owned())
+        .map_err(|error| Status::invalid_argument(format!("invalid node agent endpoint: {error}")))?
+        .connect_timeout(Duration::from_millis(500))
+        .timeout(Duration::from_secs(2));
+    let channel = endpoint.connect().await
+        .map_err(|error| Status::unavailable(format!("connect to node agent: {error}")))?;
+    let mut client = proto::agent_client::AgentClient::new(channel);
+    let reply = client.renew_lease(Request::new(proto::AgentLeaseRenewal {
+        node_id: node_id.to_owned(),
+        fencing_term: fencing.term,
+        fencing_index: fencing.index,
+        lease_duration_ms: 15_000,
+    })).await
+        .map_err(|error| Status::unavailable(format!("renew node agent lease: {error}")))?
+        .into_inner();
+    if !reply.accepted {
+        return Err(Status::failed_precondition(format!("node agent rejected lease: {}", reply.reason)));
+    }
+    Ok(())
+}
+
 fn validate_name(value: &str, description: &str) -> Result<(), Status> {
     if value.is_empty()
         || value.len() > 253
@@ -803,9 +829,11 @@ impl proto::control_plane_server::ControlPlane for ControlPlaneRpc {
             return Err(Status::invalid_argument("node CPU and memory capacity must be positive"));
         }
         let fence = self.state.current_fence()?;
+        let node_id = request.node_id;
+        let agent_address = request.address;
         let node = NodeRecord {
-            node_id: request.node_id,
-            address: request.address,
+            node_id: node_id.clone(),
+            address: agent_address.clone(),
             architecture: request.architecture,
             cpu_count: request.cpu_count,
             memory_bytes: request.memory_bytes,
@@ -819,6 +847,7 @@ impl proto::control_plane_server::ControlPlane for ControlPlaneRpc {
             last_seen_unix_ms: unix_time_ms(),
         };
         let committed = self.state.persist(StateCommand::RegisterNode(node)).await?;
+        renew_agent_lease(&agent_address, &node_id, committed).await?;
         Ok(Response::new(proto::RegistrationReply {
             accepted: true,
             fencing_term: committed.term,
@@ -840,6 +869,8 @@ impl proto::control_plane_server::ControlPlane for ControlPlaneRpc {
         if received < current.fencing {
             return Err(Status::failed_precondition("heartbeat carries a stale fencing epoch"));
         }
+        let node_id = request.node_id;
+        let agent_address = current.address.clone();
         let node = NodeRecord {
             sequence: request.sequence,
             cpu_used_millis: request.cpu_used_millis,
@@ -852,6 +883,7 @@ impl proto::control_plane_server::ControlPlane for ControlPlaneRpc {
         };
         let committed = self.state.persist(StateCommand::Heartbeat(node)).await?;
         let revision = self.state.read_index(0).await?;
+        renew_agent_lease(&agent_address, &node_id, committed).await?;
         Ok(Response::new(proto::HeartbeatReply {
             accepted: true,
             control_plane_revision: revision,
@@ -1466,6 +1498,7 @@ pub async fn serve_grpc(
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(".orbit-agent/agent.sqlite"));
     let agent = AgentRpc::open(&agent_state_path)?;
+    agent.start_lease_monitor();
     state.start_driver();
     tonic::transport::Server::builder()
         .add_service(proto::consensus_server::ConsensusServer::new(ConsensusRpc::new(state.clone())))
