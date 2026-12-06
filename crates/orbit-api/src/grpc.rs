@@ -383,7 +383,7 @@ impl ApiState {
                         (raft.id().to_owned(), snapshot.last_included_index, chunks)
                     };
                     let (leader_id, last_included_index, chunks) = snapshot;
-                    let wire_chunks = chunks.into_iter().map(|chunk| Ok(proto::SnapshotChunk {
+                    let wire_chunks = chunks.into_iter().map(|chunk| proto::SnapshotChunk {
                         term: chunk.term,
                         last_included_index: chunk.last_included_index,
                         last_included_term: chunk.last_included_term,
@@ -433,7 +433,7 @@ impl ApiState {
     async fn read_index(&self, minimum: u64) -> Result<u64, Status> {
         let context = self.read_context.fetch_add(1, Ordering::Relaxed);
         let request = {
-            let raft = self.raft.lock()
+            let mut raft = self.raft.lock()
                 .map_err(|_| Status::internal("Raft mutex poisoned"))?;
             if raft.role() != RaftRole::Leader {
                 return Err(Status::unavailable("linearizable read requires the current Raft leader"));
