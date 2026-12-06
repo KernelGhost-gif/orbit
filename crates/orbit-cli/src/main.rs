@@ -406,8 +406,16 @@ fn status_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn run_async<T>(
+    future: impl std::future::Future<Output = Result<T, Box<dyn std::error::Error>>>,
+) -> Result<T, Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(future)
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     match Cli::parse().command {
         Command::Run {
             image, cpu, memory, memory_swap, pids, network_ip, network_bridge,
@@ -486,22 +494,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("- privileged kernel isolation tests are separate from this diagnostic");
         }
         Command::Cluster { command: ClusterCommand::Init { node_id, address, server } } => {
-            register_node(&server, node_id, address).await?;
+            run_async(register_node(&server, node_id, address))?;
         }
         Command::Cluster { command: ClusterCommand::Status { server } } => {
-            cluster_status(&server).await?;
+            run_async(cluster_status(&server))?;
         }
         Command::Node { command: NodeCommand::Join { node_id, address, server } } => {
             register_node(&server, node_id, address).await?;
         }
         Command::Deploy { app, image, replicas, cpu, memory, disk_bytes, server } => {
-            deploy(&server, app, image, replicas, cpu, memory, disk_bytes).await?;
+            run_async(deploy(&server, app, image, replicas, cpu, memory, disk_bytes))?;
         }
         Command::Service { command: ServiceCommand::List { server } } => {
-            list_services(&server).await?;
+            run_async(list_services(&server))?;
         }
         Command::Logs { workload_id, since_unix_ms, server } => {
-            tail_logs(&server, workload_id, since_unix_ms).await?;
+            run_async(tail_logs(&server, workload_id, since_unix_ms))?;
         }
     }
     Ok(())
