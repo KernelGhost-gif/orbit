@@ -15,6 +15,7 @@ crc32fast.workspace = true
 prost.workspace = true
 tokio-stream.workspace = true
 futures-util.workspace = true
+libc.workspace = true
 orbit-core = { path = "../orbit-core" }
 orbit-consensus = { path = "../orbit-consensus" }
 orbit-agent = { path = "../orbit-agent" }
