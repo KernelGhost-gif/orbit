@@ -19,12 +19,13 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command as TokioCommand};
 use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::Stream;
+use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Response, Status};
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
@@ -185,15 +186,30 @@ pub struct ApiState {
     store: Arc<Mutex<ClusterStore>>,
     desired_updates: broadcast::Sender<proto::DesiredState>,
     read_context: Arc<AtomicU64>,
+    peers: Arc<BTreeMap<String, Channel>>,
 }
 
 impl ApiState {
     pub fn open(state_dir: &Path) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         fs::create_dir_all(state_dir)?;
         let node_id = std::env::var("ORBIT_NODE_ID").unwrap_or_else(|_| "orbit-control".to_owned());
+        let mut peers = BTreeMap::new();
+        if let Ok(raw) = std::env::var("ORBIT_RAFT_PEERS") {
+            for item in raw.split(',').filter(|item| !item.is_empty()) {
+                let (peer_id, address) = item.split_once('=')
+                    .ok_or_else(|| format!("invalid ORBIT_RAFT_PEERS entry: {item}"))?;
+                validate_name(peer_id, "Raft peer ID")?;
+                if peers.contains_key(peer_id) || peer_id == node_id {
+                    return Err(format!("duplicate/self Raft peer ID: {peer_id}").into());
+                }
+                let endpoint = Endpoint::from_shared(address.to_owned())?;
+                peers.insert(peer_id.to_owned(), endpoint.connect_lazy());
+            }
+        }
+        let peer_ids = peers.keys().cloned().collect::<Vec<_>>();
         let config = RaftConfig {
             id: node_id,
-            peers: Vec::new(),
+            peers: peer_ids,
             election_timeout_min_ms: 250,
             election_timeout_max_ms: 550,
             heartbeat_interval_ms: 50,
@@ -201,7 +217,7 @@ impl ApiState {
         };
         let now = unix_time_ms();
         let mut raft = RaftEngine::open(config, state_dir, now)?;
-        if raft.role() != RaftRole::Leader {
+        if peers.is_empty() && raft.role() != RaftRole::Leader {
             let _ = raft.begin_pre_vote(now)?;
         }
         let store = ClusterStore::replay(raft.state_machine(), raft.commit_index())?;
@@ -211,6 +227,7 @@ impl ApiState {
             store: Arc::new(Mutex::new(store)),
             desired_updates,
             read_context: Arc::new(AtomicU64::new(1)),
+            peers: Arc::new(peers),
         })
     }
 
