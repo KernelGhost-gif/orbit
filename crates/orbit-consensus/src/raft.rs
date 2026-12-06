@@ -667,6 +667,20 @@ impl RaftEngine {
         })
     }
 
+    pub fn record_snapshot_response(&mut self, peer: &str, match_index: u64) -> Result<bool, RaftError> {
+        self.ensure_peer(peer)?;
+        if self.role != RaftRole::Leader {
+            return Ok(false);
+        }
+        let matched = match_index.min(self.snapshot.last_included_index);
+        let previous = self.match_index.get(peer).copied().unwrap_or(0);
+        if matched > previous {
+            self.match_index.insert(peer.to_owned(), matched);
+            self.next_index.insert(peer.to_owned(), matched.saturating_add(1));
+        }
+        self.advance_commit_index()
+    }
+
     pub fn record_append_response(
         &mut self,
         peer: &str,
