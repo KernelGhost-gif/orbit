@@ -2,7 +2,7 @@
 use orbit_consensus::{RaftConfig, RaftEngine, Wal};
 use std::fs::OpenOptions;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 fn wait_forever() -> ! {
@@ -23,7 +23,7 @@ fn cluster_config(id: &str, peers: &[&str], seed: u64) -> RaftConfig {
     }
 }
 
-fn run_cluster_leader(directory: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+fn run_cluster_leader(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut a = RaftEngine::open(cluster_config("a", &["b", "c"], 101), &directory.join("a"), 0)?;
     let mut b = RaftEngine::open(cluster_config("b", &["a", "c"], 102), &directory.join("b"), 0)?;
     let mut c = RaftEngine::open(cluster_config("c", &["a", "b"], 103), &directory.join("c"), 0)?;
