@@ -7,9 +7,12 @@
 - Overlay path preconditions and host-root rejection.
 - OCI path traversal rejection and whiteout classification.
 - Seccomp architecture gate construction (filter installation is not invoked by tests).
-- Netlink ACK frame validation and IPAM allocate/release behavior.
-- WAL durable append, reopen and torn-tail truncation.
-- Single-node election majority transition.
+- Raw NETLINK_ROUTE bridge/veth/address/route operations, interface movement/configuration, IPv4 IPAM and idempotent link cleanup.
+- Privileged two-namespace packet exchange, UDP/TCP service DNS, cross-namespace TCP/UDP, and host TCP/UDP forwarding.
+- Privileged real Alpine launch with PID/proc isolation, pivot-root host-path exclusion, cgroup CPU/memory/swap/PID enforcement, read-only sysfs/proc probes, and seccomp-denied mount.
+- WAL durable append, atomic suffix truncation/prefix compaction, torn-tail recovery and crash-safe snapshots.
+- Three-node Raft PreVote/election, AppendEntries replication, conflict backtracking, commit/apply queue, ReadIndex quorum and fencing epochs.
+- 50 seeded deterministic Raft chaos runs, interrupted WAL replacement SIGKILL, single-node durable-log SIGKILL recovery, and real three-node leader SIGKILL followed by B/C quorum re-election and state convergence.
 - SQLite fencing token persistence and stale-token rejection.
 - Scheduler spread placement and anti-affinity selection.
 - Cross-crate integration of persistence, image policy, IPAM and scheduling.
