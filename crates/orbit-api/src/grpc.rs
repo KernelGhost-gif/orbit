@@ -386,7 +386,7 @@ impl ApiState {
                         (raft.id().to_owned(), snapshot.last_included_index, chunks)
                     };
                     let (leader_id, last_included_index, chunks) = snapshot;
-                    let wire_chunks = chunks.into_iter().map(|chunk| proto::SnapshotChunk {
+                    let wire_chunks = chunks.into_iter().map(move |chunk| proto::SnapshotChunk {
                         term: chunk.term,
                         last_included_index: chunk.last_included_index,
                         last_included_term: chunk.last_included_term,
