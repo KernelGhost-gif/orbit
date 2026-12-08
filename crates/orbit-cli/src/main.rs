@@ -88,6 +88,10 @@ enum Command {
         container_port: u32,
         #[arg(long, default_value_t = 0)]
         host_port: u32,
+        #[arg(long, default_value_t = 1)]
+        max_surge: u32,
+        #[arg(long, default_value_t = 0)]
+        max_unavailable: u32,
         #[arg(long, value_delimiter = ',')]
         command: Vec<String>,
         #[arg(long, default_value = "http://127.0.0.1:9090")]
@@ -334,6 +338,8 @@ struct DeployRequest {
     service: Option<String>,
     container_port: u32,
     host_port: u32,
+    max_surge: u32,
+    max_unavailable: u32,
     command: Vec<String>,
 }
 
@@ -358,6 +364,8 @@ async fn deploy(request: DeployRequest) -> Result<(), Box<dyn std::error::Error>
             service_name: request.service.unwrap_or_default(),
             container_port: request.container_port,
             host_port: request.host_port,
+            max_surge: Some(request.max_surge),
+            max_unavailable: Some(request.max_unavailable),
         }),
     }).await?.into_inner();
     if !response.found {
@@ -531,10 +539,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::Node { command: NodeCommand::Join { node_id, address, server } } => {
             run_async(register_node(&server, node_id, address))?;
         }
-        Command::Deploy { app, image, replicas, cpu, memory, disk_bytes, service, container_port, host_port, command, server } => {
+        Command::Deploy { app, image, replicas, cpu, memory, disk_bytes, service, container_port, host_port, max_surge, max_unavailable, command, server } => {
             run_async(deploy(DeployRequest {
                 server, app, image, replicas, cpu, memory, disk_bytes, service,
-                container_port, host_port, command,
+                container_port, host_port, max_surge, max_unavailable, command,
             }))?;
         }
         Command::Service { command: ServiceCommand::List { server } } => {
