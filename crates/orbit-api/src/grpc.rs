@@ -127,6 +127,18 @@ impl WorkloadRecord {
     }
 }
 
+fn replica_workload_id(deployment: &WorkloadRecord, replica_index: u32, fingerprint: &str) -> String {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    deployment.id.hash(&mut hasher);
+    replica_index.hash(&mut hasher);
+    fingerprint.hash(&mut hasher);
+    format!("w{:016x}", hasher.finish())
+}
+
+fn is_active_replica_phase(phase: &str) -> bool {
+    matches!(phase, "starting" | "running" | "unhealthy" | "stopping")
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ObservedRecord {
     node_id: String,
