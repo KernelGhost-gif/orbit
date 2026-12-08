@@ -790,12 +790,62 @@ impl ApiState {
             }
         }
 
+        // Delete or scale down replicas that are no longer part of desired state.
+        for event in existing.values() {
+            let desired = deployment_by_id.get(event.deployment_id.as_str())
+                .is_some_and(|deployment| event.replica_index < deployment.replicas);
+            if desired || event.phase == "stopped" || event.phase == "stopping" {
+                continue;
+            }
+            let Some(node) = live_nodes.iter().find(|node| node.node_id == event.node_id) else {
+                continue; // The node's own expiring lease will kill its stale workloads.
+            };
+            let mut stopping = event.clone();
+            stopping.phase = "stopping".to_owned();
+            stopping.detail = format!("stopping:{now}");
+            let token = match self.persist(StateCommand::Observe(ObservedRecord::from(stopping.clone()))).await {
+                Ok(token) => token,
+                Err(_) => return,
+            };
+            let stop = proto::ControlCommand {
+                command_id: format!("stop-{}-{}-{}", event.workload_id, event.replica_index, token.index),
+                workload_id: event.workload_id.clone(),
+                action: "stop".to_owned(),
+                fencing_term: token.term,
+                fencing_index: token.index,
+                payload: Vec::new(),
+                deployment_id: event.deployment_id.clone(),
+                replica_index: event.replica_index,
+                service_name: String::new(),
+                container_port: 0,
+                host_port: 0,
+            };
+            let phase = match send_agent_command(&node.address, stop).await {
+                Ok(result) if result.success => "stopped",
+                _ => "failed",
+            };
+            stopping.phase = phase.to_owned();
+            stopping.fencing_term = token.term;
+            stopping.fencing_index = token.index;
+            stopping.detail = if phase == "stopped" { "scaled down by desired state".to_owned() } else { "stop command failed; node lease remains the final fence".to_owned() };
+            let _ = self.persist(StateCommand::Observe(ObservedRecord::from(stopping))).await;
+        }
+
         for deployment in &deployments {
             for replica_index in 0..deployment.replicas {
                 let replica_key = (deployment.id.clone(), replica_index);
                 let workload_id = format!("{}-r{}", deployment.id, replica_index);
+                let fingerprint = format!(
+                    "image={} command={} cpu={} memory={} disk={}",
+                    deployment.image,
+                    deployment.command.join(" "),
+                    deployment.cpu_millis,
+                    deployment.memory_bytes,
+                    deployment.disk_bytes
+                );
                 if let Some(event) = existing.get(&replica_key)
                     && event.phase == "running"
+                    && event.detail == fingerprint
                     && node_by_id.contains_key(event.node_id.as_str())
                 {
                     let node = node_by_id[event.node_id.as_str()];
@@ -813,12 +863,22 @@ impl ApiState {
                     }
                 }
 
-                if let Some(event) = existing.get(&replica_key)
-                    && event.phase == "starting"
-                    && let Some(timestamp) = event.detail.strip_prefix("starting:")
-                    && timestamp.parse::<u64>().is_ok_and(|stamp| now.saturating_sub(stamp) < 20_000)
-                {
-                    continue;
+                if let Some(event) = existing.get(&replica_key) {
+                    let retry_stamp = event.detail.strip_prefix("retry:")
+                        .and_then(|value| value.split(':').next())
+                        .and_then(|value| value.parse::<u64>().ok());
+                    if event.phase == "starting"
+                        && event.detail.strip_prefix("starting:")
+                            .and_then(|value| value.parse::<u64>().ok())
+                            .is_some_and(|stamp| now.saturating_sub(stamp) < 20_000)
+                    {
+                        continue;
+                    }
+                    if matches!(event.phase.as_str(), "failed" | "unhealthy")
+                        && retry_stamp.is_some_and(|stamp| now.saturating_sub(stamp) < 5_000)
+                    {
+                        continue;
+                    }
                 }
 
                 let request = Workload {
@@ -854,6 +914,25 @@ impl ApiState {
                     Ok(token) => token,
                     Err(_) => return,
                 };
+                if let Some(previous) = existing.get(&replica_key)
+                    && previous.node_id != node.node_id
+                    && let Some(previous_node) = live_nodes.iter().find(|candidate| candidate.node_id == previous.node_id)
+                {
+                    let stop = proto::ControlCommand {
+                        command_id: format!("move-stop-{}-{}", workload_id, token.index),
+                        workload_id: workload_id.clone(),
+                        action: "stop".to_owned(),
+                        fencing_term: token.term,
+                        fencing_index: token.index,
+                        payload: Vec::new(),
+                        deployment_id: deployment.id.clone(),
+                        replica_index,
+                        service_name: String::new(),
+                        container_port: 0,
+                        host_port: 0,
+                    };
+                    let _ = send_agent_command(&previous_node.address, stop).await;
+                }
                 let payload = match serde_json::to_vec(&StartWorkload {
                     image: deployment.image.clone(),
                     command: deployment.command.clone(),
@@ -902,21 +981,34 @@ impl ApiState {
                             tokio::time::sleep(Duration::from_millis(250)).await;
                         }
                         completed.phase = if healthy { "running" } else { "unhealthy" }.to_owned();
-                        completed.detail = if healthy { "HTTP health probe passed".to_owned() } else { "HTTP health probe did not become healthy".to_owned() };
+                        completed.detail = if healthy {
+                            fingerprint
+                        } else {
+                            format!("retry:{now}:HTTP health probe did not become healthy")
+                        };
                     }
                     Ok(response) => {
                         completed.phase = "failed".to_owned();
-                        completed.detail = response.into_inner().detail;
+                        completed.detail = format!("retry:{now}:{}", response.into_inner().detail);
                     }
                     Err(error) => {
                         completed.phase = "failed".to_owned();
-                        completed.detail = error.to_string();
+                        completed.detail = format!("retry:{now}:{error}");
                     }
                 }
                 let _ = self.persist(StateCommand::Observe(ObservedRecord::from(completed))).await;
             }
         }
     }
+}
+
+async fn send_agent_command(
+    address: &str,
+    command: proto::ControlCommand,
+) -> Result<proto::CommandResult, Status> {
+    let mut client = proto::agent_client::AgentClient::connect(address.to_owned()).await
+        .map_err(|error| Status::unavailable(format!("connect to agent {address}: {error}")))?;
+    Ok(client.execute(Request::new(command)).await?.into_inner())
 }
 
 async fn probe_http(address: SocketAddr) -> bool {
