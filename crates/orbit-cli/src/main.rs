@@ -370,14 +370,25 @@ async fn deploy(
 }
 
 async fn list_services(server: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use orbit_api::proto::control_plane_client::ControlPlaneClient;
     use orbit_api::proto::deployment_service_client::DeploymentServiceClient;
-    use orbit_api::proto::ListDeploymentsRequest;
+    use orbit_api::proto::{ListDeploymentsRequest, ListReplicasRequest};
 
     let mut client = DeploymentServiceClient::connect(server.to_owned()).await?;
     let response = client.list_deployments(ListDeploymentsRequest { minimum_revision: 0 }).await?.into_inner();
     println!("services at revision {}:", response.revision);
+    let mut control = ControlPlaneClient::connect(server.to_owned()).await?;
     for workload in response.workloads {
-        println!("{}\t{}\treplicas={}", workload.id, workload.image, workload.replicas);
+        println!("{}\\t{}\\tdesired={}", workload.id, workload.image, workload.replicas);
+        let replicas = control.list_replicas(ListReplicasRequest {
+            deployment_id: workload.id.clone(),
+        }).await?.into_inner();
+        for replica in replicas.replicas {
+            println!(
+                "  replica={}\\t{}\\t{}\\t{}",
+                replica.replica_index, replica.phase, replica.node_id, replica.address
+            );
+        }
     }
     Ok(())
 }
