@@ -742,6 +742,18 @@ impl ApiState {
         Ok(store.nodes.values().cloned().collect())
     }
 
+    async fn stop_service_network(&self) {
+        let mut runtime = self.network.lock().await;
+        if let Some(task) = runtime.dns_udp.take() {
+            task.abort();
+        }
+        if let Some(task) = runtime.dns_tcp.take() {
+            task.abort();
+        }
+        runtime.dns = ServiceDns::default();
+        runtime.dns_names.clear();
+    }
+
     async fn sync_service_network(
         &self,
         deployments: &[WorkloadRecord],
@@ -805,7 +817,10 @@ impl ApiState {
         let is_leader = self.raft.lock()
             .map(|raft| raft.role() == RaftRole::Leader)
             .unwrap_or(false);
-        if !is_leader { return; }
+        if !is_leader {
+            self.stop_service_network().await;
+            return;
+        }
 
         let (nodes, deployments, observations) = {
             let Ok(store) = self.store.lock() else { return; };
