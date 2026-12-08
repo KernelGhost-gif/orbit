@@ -1004,6 +1004,30 @@ impl proto::control_plane_server::ControlPlane for ControlPlaneRpc {
         }))
     }
 
+    async fn list_replicas(
+        &self,
+        request: Request<proto::ListReplicasRequest>,
+    ) -> Result<Response<proto::ReplicaList>, Status> {
+        let request = request.into_inner();
+        if !request.deployment_id.is_empty() {
+            validate_name(&request.deployment_id, "deployment ID")?;
+        }
+        let revision = self.state.read_index(0).await?;
+        let store = self.state.store.lock()
+            .map_err(|_| Status::internal("cluster store mutex poisoned"))?;
+        let replicas = if request.deployment_id.is_empty() {
+            store.observations.keys()
+                .filter_map(|key| key.split_once(':').map(|(deployment, _)| deployment.to_owned()))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .flat_map(|deployment| store.replica_statuses(&deployment))
+                .collect()
+        } else {
+            store.replica_statuses(&request.deployment_id)
+        };
+        Ok(Response::new(proto::ReplicaList { revision, replicas }))
+    }
+
     async fn watch_desired_state(
         &self,
         request: Request<proto::AgentStreamRequest>,
@@ -1531,6 +1555,43 @@ impl proto::agent_server::Agent for AgentRpc {
                 success: false,
                 detail: error.to_string(),
             })),
+        }
+    }
+
+    async fn inspect_workload(
+        &self,
+        request: Request<proto::InspectWorkloadRequest>,
+    ) -> Result<Response<proto::WorkloadInspection>, Status> {
+        let workload_id = request.into_inner().workload_id;
+        validate_name(&workload_id, "workload ID")?;
+        let mut children = self.children.lock().await;
+        let Some(child) = children.get_mut(&workload_id) else {
+            return Ok(Response::new(proto::WorkloadInspection {
+                workload_id,
+                state: "stopped".to_owned(),
+                pid: 0,
+                exit_code: 0,
+            }));
+        };
+        let pid = child.id().and_then(|value| i32::try_from(value).ok()).unwrap_or(0);
+        match child.try_wait() {
+            Ok(None) => Ok(Response::new(proto::WorkloadInspection {
+                workload_id,
+                state: "running".to_owned(),
+                pid,
+                exit_code: 0,
+            })),
+            Ok(Some(status)) => {
+                let exit_code = status.code().unwrap_or(-1);
+                children.remove(&workload_id);
+                Ok(Response::new(proto::WorkloadInspection {
+                    workload_id,
+                    state: "exited".to_owned(),
+                    pid,
+                    exit_code,
+                }))
+            }
+            Err(error) => Err(Status::internal(format!("inspect workload process: {error}"))),
         }
     }
 
