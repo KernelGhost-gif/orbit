@@ -147,3 +147,32 @@ jobs:
         run: cargo test -p orbit-api --lib agent_lease_tests -- --nocapture
       - name: Verify three API processes, gRPC replication and SIGKILL leader failover
         run: cargo test -p orbit-api --test three_node_failover -- --nocapture
+
+  orchestration-failover-gate:
+    name: Six real replicas, HTTP readiness and node SIGKILL recovery
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Build control-plane, agent and runtime executables
+        run: |
+          cargo build -p orbit-api --bins
+          cargo build -p orbit-cli --bin orbit
+      - name: Run privileged three-node six-replica orchestration test
+        run: |
+          CARGO_BIN="$(command -v cargo)"
+          RUSTC_BIN="$(rustup which rustc)"
+          sudo rm -rf /tmp/orbit-orchestration-ci
+          sudo env \
+            "PATH=$PATH" \
+            "CARGO_HOME=$CARGO_HOME" \
+            "RUSTUP_HOME=$RUSTUP_HOME" \
+            "RUSTC=$RUSTC_BIN" \
+            "ORBIT_PRIVILEGED_TESTS=1" \
+            "ORBIT_HOME=/tmp/orbit-orchestration-ci" \
+            "ORBIT_CGROUP_ROOT=/sys/fs/cgroup" \
+            "ORBIT_CLI_BIN=$GITHUB_WORKSPACE/target/debug/orbit" \
+            "$CARGO_BIN" test -p orbit-api --test three_node_orchestration -- --nocapture
