@@ -1690,6 +1690,7 @@ impl AgentRpc {
 
     pub fn start_lease_monitor(&self) {
         let children = self.children.clone();
+        let tcp_forwarders = self.tcp_forwarders.clone();
         let lease = self.lease.clone();
         let command_gate = self.command_gate.clone();
         tokio::spawn(async move {
@@ -1714,6 +1715,10 @@ impl AgentRpc {
                         let _ = child.wait().await;
                     }
                     active.clear();
+                    let mut forwarders = tcp_forwarders.lock().await;
+                    for (_, task) in std::mem::take(&mut *forwarders) {
+                        task.abort();
+                    }
                 }
             }
         });
