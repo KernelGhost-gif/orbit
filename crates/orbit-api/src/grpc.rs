@@ -245,6 +245,7 @@ impl ClusterStore {
     }
 }
 
+#[derive(Default)]
 struct NetworkRuntime {
     dns: ServiceDns,
     dns_names: std::collections::BTreeSet<String>,
@@ -252,16 +253,6 @@ struct NetworkRuntime {
     dns_tcp: Option<tokio::task::JoinHandle<()>>,
 }
 
-impl Default for NetworkRuntime {
-    fn default() -> Self {
-        Self {
-            dns: ServiceDns::default(),
-            dns_names: std::collections::BTreeSet::new(),
-            dns_udp: None,
-            dns_tcp: None,
-        }
-    }
-}
 
 #[derive(Clone)]
 pub struct ApiState {
