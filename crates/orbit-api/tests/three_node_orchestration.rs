@@ -13,6 +13,8 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::process::{Child, Command};
 use tokio::time::sleep;
 use tonic::transport::{Channel, Endpoint};
@@ -138,6 +140,48 @@ fn healthy_distribution(replicas: &[ReplicaStatus], expected_nodes: usize) -> bo
     running.len() == 6 && nodes.len() == expected_nodes
 }
 
+async fn http_ok(address: SocketAddr) -> bool {
+    let Ok(Ok(mut stream)) = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(address)).await else {
+        return false;
+    };
+    if stream.write_all(b"GET / HTTP/1.0\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n").await.is_err() {
+        return false;
+    }
+    let mut response = [0_u8; 128];
+    let Ok(Ok(length)) = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut response)).await else {
+        return false;
+    };
+    response[..length].starts_with(b"HTTP/1.1 2")
+        || response[..length].starts_with(b"HTTP/1.0 2")
+        || response[..length].starts_with(b"HTTP/1.1 3")
+        || response[..length].starts_with(b"HTTP/1.0 3")
+}
+
+async fn query_service_dns(name: &str) -> Option<std::net::Ipv4Addr> {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.ok()?;
+    let mut query = vec![0x4f, 0x52, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+    for label in name.split('.') {
+        let length = u8::try_from(label.len()).ok()?;
+        query.push(length);
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.push(0);
+    query.extend_from_slice(&1_u16.to_be_bytes());
+    query.extend_from_slice(&1_u16.to_be_bytes());
+    socket.send_to(&query, "10.88.0.1:53").await.ok()?;
+    let mut response = [0_u8; 512];
+    let (length, _) = tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut response)).await.ok()?.ok()?;
+    if length < 4 || u16::from_be_bytes([response[6], response[7]]) == 0 {
+        return None;
+    }
+    Some(std::net::Ipv4Addr::new(
+        response[length - 4],
+        response[length - 3],
+        response[length - 2],
+        response[length - 1],
+    ))
+}
+
 async fn wait_for_healthy_distribution(
     addresses: &BTreeMap<String, SocketAddr>,
     expected_nodes: usize,
@@ -174,7 +218,7 @@ async fn create_deployment(address: SocketAddr) -> Result<u64, tonic::Status> {
             command: vec!["nginx".to_owned(), "-g".to_owned(), "daemon off;".to_owned()],
             service_name: "web".to_owned(),
             container_port: 80,
-            host_port: 0,
+            host_port: 18080,
         }),
     })).await?.into_inner();
     if !response.found {
@@ -291,6 +335,13 @@ async fn three_node_cluster_runs_six_http_replicas_and_recovers_after_node_sigki
         initial_replicas.iter().filter(|replica| replica.phase == "running").count(),
         6
     );
+    assert!(http_ok(SocketAddr::from(([127, 0, 0, 1], 18080))).await, "host-forwarded service must return HTTP");
+    let dns_address = query_service_dns("web.orbit.internal").await
+        .expect("service DNS must return an A record");
+    assert!(
+        initial_replicas.iter().any(|replica| replica.phase == "running" && replica.address == dns_address.to_string()),
+        "service DNS must resolve to a healthy replica IP"
+    );
 
     let failed_node = healthy_leader.clone();
     let failed = nodes.iter_mut().find(|node| node.id == failed_node)
@@ -317,6 +368,13 @@ async fn three_node_cluster_runs_six_http_replicas_and_recovers_after_node_sigki
     assert!(
         recovered.iter().all(|replica| replica.node_id != failed_node),
         "no replica may remain assigned to the killed node"
+    );
+    assert!(http_ok(SocketAddr::from(([127, 0, 0, 1], 18080))).await, "host-forwarded service must recover after node SIGKILL");
+    let recovered_dns = query_service_dns("web.orbit.internal").await
+        .expect("service DNS must remain available after leader loss");
+    assert!(
+        recovered.iter().any(|replica| replica.phase == "running" && replica.address == recovered_dns.to_string()),
+        "DNS must converge to an IP on a surviving node"
     );
 
     for node in &mut nodes {
