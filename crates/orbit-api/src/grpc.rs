@@ -2030,6 +2030,10 @@ impl proto::agent_server::Agent for AgentRpc {
                     .map_err(|error| Status::invalid_argument(format!("invalid workload payload: {error}")))?,
             ),
             "stop" | "kill" => None,
+            "forward" => Some(
+                serde_json::from_slice::<StartWorkload>(&command.payload)
+                    .map_err(|error| Status::invalid_argument(format!("invalid forward payload: {error}")))?,
+            ),
             action => return Err(Status::invalid_argument(format!("unsupported container action: {action}"))),
         };
 
@@ -2083,9 +2087,10 @@ impl proto::agent_server::Agent for AgentRpc {
         if existing.is_some_and(|current| token <= current) {
             return Err(Status::failed_precondition("workload command carries a stale or duplicate fence"));
         }
-        if existing.is_some() {
+        if existing.is_some() && command.action != "forward" {
             // Terminate the previous generation before persisting the replacement
-            // token, so no stale process can outlive its fencing lock.
+            // token, so no stale process can outlive its fencing lock. A forward
+            // command advances the fence without replacing the healthy process.
             self.terminate(&command.workload_id).await?;
         }
         self.store.lock()
@@ -2098,9 +2103,28 @@ impl proto::agent_server::Agent for AgentRpc {
                 self.start(&command.workload_id, start_specification.clone().expect("validated start payload")).await
             }
             "stop" | "kill" => self.terminate(&command.workload_id).await,
+            "forward" => {
+                let specification = start_specification.as_ref().expect("validated forward payload");
+                let address = specification.network_ip.as_deref()
+                    .ok_or_else(|| Status::failed_precondition("forwarding requires a container IP"))?
+                    .parse::<Ipv4Addr>()
+                    .map_err(|error| Status::invalid_argument(format!("invalid container IP: {error}")))?;
+                let port = u16::try_from(command.host_port)
+                    .map_err(|_| Status::invalid_argument("host port is outside 1..65535"))?;
+                let target_port = u16::try_from(command.container_port)
+                    .map_err(|_| Status::invalid_argument("container port is outside 1..65535"))?;
+                self.start_tcp_forwarder(
+                    &command.workload_id,
+                    port,
+                    SocketAddr::from((address, target_port)),
+                ).await
+            }
             _ => unreachable!("action was validated above"),
         };
-        if result.is_ok() && command.action != "stop" && command.host_port != 0 {
+        if result.is_ok()
+            && matches!(command.action.as_str(), "start" | "run" | "restart")
+            && command.host_port != 0
+        {
             let Some(specification) = start_specification.as_ref() else {
                 return Err(Status::invalid_argument("host forwarding requires a start workload payload"));
             };
