@@ -153,6 +153,27 @@ fn is_active_replica_phase(phase: &str) -> bool {
     matches!(phase, "starting" | "running" | "unhealthy" | "stopping" | "failed")
 }
 
+fn replica_attempt(detail: &str) -> u32 {
+    let mut parts = detail.split(':');
+    match parts.next() {
+        Some("retry") => {
+            let _timestamp = parts.next();
+            parts.next().and_then(|value| value.parse::<u32>().ok()).unwrap_or(0)
+        }
+        Some("starting") => {
+            let _timestamp = parts.next();
+            parts.next().and_then(|value| value.parse::<u32>().ok()).unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+fn retry_delay_ms(attempt: u32) -> u64 {
+    5_000_u64
+        .saturating_mul(1_u64.checked_shl(attempt.saturating_sub(1).min(6)).unwrap_or(64))
+        .min(300_000)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ObservedRecord {
     node_id: String,
@@ -1064,8 +1085,9 @@ impl ApiState {
                 if current_events.iter().any(|event| {
                     event.phase == "starting"
                         && event.detail.strip_prefix("starting:")
+                            .and_then(|value| value.split(':').next())
                             .and_then(|value| value.parse::<u64>().ok())
-                            .is_some_and(|stamp| now.saturating_sub(stamp) < 60_000)
+                            .is_some_and(|stamp| now.saturating_sub(stamp) < 300_000)
                 }) {
                     // One replacement at a time bounds the surge to one replica.
                     return;
@@ -1075,7 +1097,7 @@ impl ApiState {
                         && event.detail.strip_prefix("retry:")
                             .and_then(|value| value.split(':').next())
                             .and_then(|value| value.parse::<u64>().ok())
-                            .is_some_and(|stamp| now.saturating_sub(stamp) < 5_000)
+                            .is_some_and(|stamp| now.saturating_sub(stamp) < retry_delay_ms(replica_attempt(&event.detail)))
                 }) {
                     return;
                 }
@@ -1140,13 +1162,18 @@ impl ApiState {
                 }
                 let Some(ip) = allocate_replica_ip(&mut used_ips) else { return; };
                 let initial_host_port = if older_active { 0 } else { deployment.host_port };
+                let attempt = current_events.iter()
+                    .map(|event| replica_attempt(&event.detail))
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
                 let starting = proto::AgentEvent {
                     node_id: node.node_id.clone(),
                     workload_id: workload_id.clone(),
                     phase: "starting".to_owned(),
                     fencing_term: 0,
                     fencing_index: 0,
-                    detail: format!("starting:{now}"),
+                    detail: format!("starting:{now}:{attempt}"),
                     deployment_id: deployment.id.clone(),
                     replica_index,
                     address: ip.to_string(),
@@ -1206,16 +1233,16 @@ impl ApiState {
                         completed.detail = if healthy {
                             fingerprint.clone()
                         } else {
-                            format!("retry:{now}:HTTP health probe did not become healthy")
+                            format!("retry:{now}:{attempt}:HTTP health probe did not become healthy")
                         };
                     }
                     Ok(response) => {
                         completed.phase = "failed".to_owned();
-                        completed.detail = format!("retry:{now}:{}", response.into_inner().detail);
+                        completed.detail = format!("retry:{now}:{attempt}:{}", response.into_inner().detail);
                     }
                     Err(error) => {
                         completed.phase = "failed".to_owned();
-                        completed.detail = format!("retry:{now}:{error}");
+                        completed.detail = format!("retry:{now}:{attempt}:{error}");
                     }
                 }
                 let healthy = completed.phase == "running";
