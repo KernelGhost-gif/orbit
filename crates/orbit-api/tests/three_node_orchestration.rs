@@ -145,12 +145,11 @@ async fn wait_for_healthy_distribution(
 ) -> Option<(String, Vec<ReplicaStatus>)> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if let Some(leader) = wait_for_leader(addresses, Duration::from_secs(2)).await {
-            if let Ok(replicas) = list_replicas(addresses[&leader]).await
-                && healthy_distribution(&replicas, expected_nodes)
-            {
-                return Some((leader, replicas));
-            }
+        if let Some(leader) = wait_for_leader(addresses, Duration::from_secs(2)).await
+            && let Ok(replicas) = list_replicas(addresses[&leader]).await
+            && healthy_distribution(&replicas, expected_nodes)
+        {
+            return Some((leader, replicas));
         }
         sleep(Duration::from_millis(250)).await;
     }
