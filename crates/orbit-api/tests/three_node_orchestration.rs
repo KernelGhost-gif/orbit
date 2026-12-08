@@ -6,7 +6,7 @@ use orbit_api::proto::deployment_service_client::DeploymentServiceClient;
 use orbit_api::proto::telemetry_client::TelemetryClient;
 use orbit_api::proto::{
     CreateDeploymentRequest, ListReplicasRequest, NodeTelemetry, ReadIndexRequest,
-    ReplicaStatus, TelemetryRequest, WorkloadSpec,
+    ReplicaStatus, TelemetryRequest, UpdateDeploymentRequest, WorkloadSpec,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{SocketAddr, TcpListener};
@@ -229,6 +229,68 @@ async fn create_deployment(address: SocketAddr, host_port: u16) -> Result<u64, t
     Ok(response.revision)
 }
 
+async fn update_deployment(address: SocketAddr, host_port: u16) -> Result<u64, tonic::Status> {
+    let channel = connect(address).await.map_err(|error| {
+        tonic::Status::unavailable(format!("connect to deployment service: {error}"))
+    })?;
+    let mut client = DeploymentServiceClient::new(channel);
+    let response = client.update_deployment(Request::new(UpdateDeploymentRequest {
+        workload: Some(WorkloadSpec {
+            id: "web".to_owned(),
+            image: "nginx:alpine".to_owned(),
+            replicas: 6,
+            cpu_millis: 1000,
+            memory_bytes: 256 * 1024 * 1024,
+            disk_bytes: 1,
+            fencing_term: 0,
+            fencing_index: 0,
+            command: vec![
+                "nginx".to_owned(), "-g".to_owned(), "daemon off; worker_processes 2;".to_owned(),
+            ],
+            service_name: "web".to_owned(),
+            container_port: 80,
+            host_port: u32::from(host_port),
+            max_surge: Some(1),
+            max_unavailable: Some(0),
+        }),
+    })).await?.into_inner();
+    if !response.found {
+        return Err(tonic::Status::internal(format!("deployment update failed: {}", response.reason)));
+    }
+    Ok(response.revision)
+}
+
+async fn wait_for_rolling_update(
+    address: SocketAddr,
+    previous: &BTreeSet<String>,
+    timeout: Duration,
+) -> Option<Vec<ReplicaStatus>> {
+    let deadline = Instant::now() + timeout;
+    let mut maximum_running = 0_usize;
+    let mut minimum_running = usize::MAX;
+    while Instant::now() < deadline {
+        let replicas = list_replicas(address).await.ok()?;
+        let running = replicas.iter().filter(|replica| replica.phase == "running").collect::<Vec<_>>();
+        maximum_running = maximum_running.max(running.len());
+        minimum_running = minimum_running.min(running.len());
+        if running.iter().any(|replica| previous.contains(&replica.workload_id)) {
+            assert!(running.len() >= 6, "max_unavailable=0 must keep all six replicas healthy");
+        }
+        assert!(running.len() <= 7, "max_surge=1 must never exceed seven active healthy generations");
+        let replacement_ids = running.iter()
+            .filter(|replica| !previous.contains(&replica.workload_id))
+            .map(|replica| replica.replica_index)
+            .collect::<BTreeSet<_>>();
+        if running.len() == 6 && replacement_ids.len() == 6 {
+            assert!(maximum_running <= 7);
+            assert!(minimum_running >= 6);
+            return Some(replicas);
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+    None
+}
+
 async fn kill_node(node: &mut NodeProcess) {
     if let Some(raw_pid) = node.agent.id()
         && let Ok(pid) = libc::pid_t::try_from(raw_pid)
@@ -349,6 +411,30 @@ async fn three_node_cluster_runs_six_http_replicas_and_recovers_after_node_sigki
         initial_replicas.iter().any(|replica| replica.phase == "running" && replica.address == dns_address.to_string()),
         "service DNS must resolve to a healthy replica IP"
     );
+
+    let previous_ids = initial_replicas.iter()
+        .filter(|replica| replica.phase == "running")
+        .map(|replica| replica.workload_id.clone())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(previous_ids.len(), 6, "initial deployment must have six distinct replica generations");
+    update_deployment(api_addresses[&healthy_leader], host_port)
+        .await
+        .expect("rolling deployment update must commit");
+    let rolled_out = wait_for_rolling_update(
+        api_addresses[&healthy_leader],
+        &previous_ids,
+        Duration::from_secs(180),
+    ).await.expect("max-surge=1, max-unavailable=0 rollout must replace all six replicas");
+    assert_eq!(
+        rolled_out.iter().filter(|replica| replica.phase == "running").count(),
+        6
+    );
+    assert!(
+        rolled_out.iter().filter(|replica| replica.phase == "running")
+            .all(|replica| !previous_ids.contains(&replica.workload_id)),
+        "all healthy replicas must use the replacement workload generation"
+    );
+    assert!(http_ok(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, host_port))).await, "host forwarding must survive rolling replacement");
 
     let failed_node = healthy_leader.clone();
     let failed = nodes.iter_mut().find(|node| node.id == failed_node)
