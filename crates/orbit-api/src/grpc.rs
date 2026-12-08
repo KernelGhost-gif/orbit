@@ -1718,6 +1718,21 @@ impl AgentRpc {
                 .arg("--network-gateway").arg("10.88.0.1")
                 .arg("--network-prefix").arg("24");
         }
+        // The Agent is the workload supervisor. If it dies abruptly, kill its
+        // direct orbit-run child; runtime applies parent-death signalling to PID 1.
+        use std::os::unix::process::CommandExt;
+        // SAFETY: pre_exec performs only async-signal-safe libc calls before exec.
+        unsafe {
+            command.as_std_mut().pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() == 1 {
+                    return Err(std::io::Error::from_raw_os_error(libc::ECHILD));
+                }
+                Ok(())
+            });
+        }
         let mut child = command
             .arg(&specification.image)
             .arg("--")
