@@ -135,3 +135,15 @@ jobs:
           components: clippy
       - name: Run deterministic Raft chaos and SIGKILL recovery gate
         run: cargo test -p orbit-consensus --test raft_chaos -- --nocapture
+
+  control-plane-failover-gate:
+    name: Three-process gRPC failover and agent lease fencing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify agent lease expiry and workload fence ordering
+        run: cargo test -p orbit-api --lib agent_lease_tests -- --nocapture
+      - name: Verify three API processes, gRPC replication and SIGKILL leader failover
+        run: cargo test -p orbit-api --test three_node_failover -- --nocapture
