@@ -1890,6 +1890,9 @@ impl AgentRpc {
         host_port: u16,
         target: SocketAddr,
     ) -> Result<(), Status> {
+        if self.tcp_forwarders.lock().await.contains_key(workload_id) {
+            return Ok(());
+        }
         let listener = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, host_port))).await
             .map_err(|error| Status::unavailable(format!("bind host port {host_port}: {error}")))?;
         let task = tokio::spawn(async move {
