@@ -219,6 +219,8 @@ async fn create_deployment(address: SocketAddr, host_port: u16) -> Result<u64, t
             service_name: "web".to_owned(),
             container_port: 80,
             host_port: u32::from(host_port),
+            max_surge: Some(1),
+            max_unavailable: Some(0),
         }),
     })).await?.into_inner();
     if !response.found {
