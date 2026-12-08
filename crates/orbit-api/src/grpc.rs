@@ -1080,6 +1080,9 @@ impl ApiState {
                     return;
                 }
 
+                let older_active = generations.iter().any(|event| {
+                    is_active_replica_phase(&event.phase) && event.workload_id != workload_id
+                });
                 if older_active && deployment.max_surge == 0 {
                     if deployment.max_unavailable == 0 {
                         return;
@@ -1136,9 +1139,6 @@ impl ApiState {
                     capacity.used = capacity.used.saturating_add(request.resources);
                 }
                 let Some(ip) = allocate_replica_ip(&mut used_ips) else { return; };
-                let older_active = generations.iter().any(|event| {
-                    is_active_replica_phase(&event.phase) && event.workload_id != workload_id
-                });
                 let initial_host_port = if older_active { 0 } else { deployment.host_port };
                 let starting = proto::AgentEvent {
                     node_id: node.node_id.clone(),
