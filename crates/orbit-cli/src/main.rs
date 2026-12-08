@@ -82,6 +82,14 @@ enum Command {
         memory: String,
         #[arg(long, default_value_t = 0)]
         disk_bytes: u64,
+        #[arg(long)]
+        service: Option<String>,
+        #[arg(long, default_value_t = 80)]
+        container_port: u32,
+        #[arg(long, default_value_t = 0)]
+        host_port: u32,
+        #[arg(long, value_delimiter = ',')]
+        command: Vec<String>,
         #[arg(long, default_value = "http://127.0.0.1:9090")]
         server: String,
     },
@@ -323,6 +331,10 @@ async fn deploy(
     cpu: String,
     memory: String,
     disk_bytes: u64,
+    service: Option<String>,
+    container_port: u32,
+    host_port: u32,
+    command: Vec<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use orbit_api::proto::deployment_service_client::DeploymentServiceClient;
     use orbit_api::proto::{CreateDeploymentRequest, WorkloadSpec};
@@ -340,10 +352,10 @@ async fn deploy(
             disk_bytes,
             fencing_term: 0,
             fencing_index: 0,
-            command: Vec::new(),
-            service_name: String::new(),
-            container_port: 80,
-            host_port: 0,
+            command,
+            service_name: service.unwrap_or_default(),
+            container_port,
+            host_port,
         }),
     }).await?.into_inner();
     if !response.found {
@@ -506,8 +518,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::Node { command: NodeCommand::Join { node_id, address, server } } => {
             run_async(register_node(&server, node_id, address))?;
         }
-        Command::Deploy { app, image, replicas, cpu, memory, disk_bytes, server } => {
-            run_async(deploy(&server, app, image, replicas, cpu, memory, disk_bytes))?;
+        Command::Deploy { app, image, replicas, cpu, memory, disk_bytes, service, container_port, host_port, command, server } => {
+            run_async(deploy(&server, app, image, replicas, cpu, memory, disk_bytes, service, container_port, host_port, command))?;
         }
         Command::Service { command: ServiceCommand::List { server } } => {
             run_async(list_services(&server))?;
