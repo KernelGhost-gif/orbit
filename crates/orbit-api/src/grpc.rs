@@ -1154,6 +1154,40 @@ impl ApiState {
                 };
                 let placement = match choose_node(&request, &capacities, Strategy::Spread) {
                     Ok(placement) => placement,
+                    Err(_) if older_active && deployment.max_unavailable > 0 => {
+                        let Some(old) = generations.iter().find(|event| {
+                            is_active_replica_phase(&event.phase) && event.workload_id != workload_id
+                        }) else { return; };
+                        let mut stopping = old.clone();
+                        stopping.phase = "stopping".to_owned();
+                        stopping.detail = format!("rollout-capacity:{now}");
+                        let token = match self.persist(StateCommand::Observe(ObservedRecord::from(stopping.clone()))).await {
+                            Ok(token) => token,
+                            Err(_) => return,
+                        };
+                        let stopped = if let Some(old_node) = node_by_id.get(old.node_id.as_str()) {
+                            let stop = proto::ControlCommand {
+                                command_id: format!("capacity-stop-{}-{}", old.workload_id, token.index),
+                                workload_id: old.workload_id.clone(),
+                                action: "stop".to_owned(),
+                                fencing_term: token.term,
+                                fencing_index: token.index,
+                                payload: Vec::new(),
+                                deployment_id: deployment.id.clone(),
+                                replica_index,
+                                service_name: String::new(),
+                                container_port: 0,
+                                host_port: 0,
+                            };
+                            send_agent_command(&old_node.address, stop).await.is_ok_and(|result| result.success)
+                        } else { true };
+                        stopping.phase = if stopped { "stopped" } else { "failed" }.to_owned();
+                        stopping.fencing_term = token.term;
+                        stopping.fencing_index = token.index;
+                        stopping.detail = format!("retry:{now}:1:released capacity for rollout");
+                        let _ = self.persist(StateCommand::Observe(ObservedRecord::from(stopping))).await;
+                        return;
+                    }
                     Err(_) => return,
                 };
                 let Some(node) = live_nodes.iter().find(|node| node.node_id == placement.node_id) else { continue; };
