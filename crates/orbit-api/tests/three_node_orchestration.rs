@@ -144,7 +144,7 @@ async fn http_ok(address: SocketAddr) -> bool {
     let Ok(Ok(mut stream)) = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(address)).await else {
         return false;
     };
-    if stream.write_all(b"GET / HTTP/1.0\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n").await.is_err() {
+    if stream.write_all(b"GET / HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.is_err() {
         return false;
     }
     let mut response = [0_u8; 128];
