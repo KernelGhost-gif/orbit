@@ -91,8 +91,17 @@ async fn connect_control_plane(
 async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let node_id = std::env::var("ORBIT_NODE_ID")
         .map_err(|_| "ORBIT_NODE_ID must uniquely identify this node")?;
-    let control_plane = std::env::var("ORBIT_CONTROL_PLANE_ADDR")
-        .unwrap_or_else(|_| "http://127.0.0.1:9090".to_owned());
+    let control_planes = std::env::var("ORBIT_CONTROL_PLANE_ADDRS")
+        .or_else(|_| std::env::var("ORBIT_CONTROL_PLANE_ADDR"))
+        .unwrap_or_else(|_| "http://127.0.0.1:9090".to_owned())
+        .split(',')
+        .map(str::trim)
+        .filter(|address| !address.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if control_planes.is_empty() {
+        return Err("at least one control-plane gRPC endpoint is required".into());
+    }
     let bind_address = configured_address("ORBIT_AGENT_ADDR", "127.0.0.1:9091")?;
     let advertise_address = std::env::var("ORBIT_AGENT_ADVERTISE_ADDR")
         .unwrap_or_else(|_| format!("http://{bind_address}"));
@@ -121,61 +130,84 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             return Err("local Agent gRPC server exited".into());
         }
 
-        match connect_control_plane(&control_plane).await {
-            Ok(mut client) => {
-                if fencing_term == 0 || fencing_index == 0 {
-                    match client.register_node(Request::new(NodeRegistration {
-                        node_id: node_id.clone(),
-                        address: advertise_address.clone(),
-                        architecture: architecture.clone(),
-                        cpu_count,
-                        memory_bytes,
-                        disk_bytes,
-                    })).await {
-                        Ok(response) => {
-                            let reply = response.into_inner();
-                            if !reply.accepted {
-                                return Err(format!("control plane rejected registration: {}", reply.reason).into());
-                            }
+        let mut accepted = false;
+        if fencing_term == 0 || fencing_index == 0 {
+            let registration = NodeRegistration {
+                node_id: node_id.clone(),
+                address: advertise_address.clone(),
+                architecture: architecture.clone(),
+                cpu_count,
+                memory_bytes,
+                disk_bytes,
+            };
+            for address in &control_planes {
+                let mut client = match connect_control_plane(address).await {
+                    Ok(client) => client,
+                    Err(error) => {
+                        eprintln!("orbit-agent: control-plane {address} unavailable: {error}");
+                        continue;
+                    }
+                };
+                match client.register_node(Request::new(registration.clone())).await {
+                    Ok(response) => {
+                        let reply = response.into_inner();
+                        if reply.accepted {
                             fencing_term = reply.fencing_term;
                             fencing_index = reply.fencing_index;
-                        }
-                        Err(error) => {
-                            eprintln!("orbit-agent: registration retry: {error}");
+                            accepted = fencing_term > 0 && fencing_index > 0;
+                            if accepted { break; }
+                        } else {
+                            eprintln!("orbit-agent: registration rejected by {address}: {}", reply.reason);
                         }
                     }
-                } else {
-                    sequence = sequence.saturating_add(1);
-                    let (_, memory_used_bytes) = memory_sample().unwrap_or((memory_bytes, memory_bytes));
-                    let (_, disk_used_bytes) = disk_sample().unwrap_or((disk_bytes, disk_bytes));
-                    let heartbeat = NodeHeartbeat {
-                        node_id: node_id.clone(),
-                        sequence,
-                        fencing_term,
-                        fencing_index,
-                        cpu_used_millis: cpu_used_millis(&mut prior_cpu, cpu_count),
-                        memory_used_bytes,
-                        disk_used_bytes,
-                        healthy: true,
-                    };
-                    match client.heartbeat(Request::new(heartbeat)).await {
-                        Ok(response) => {
-                            let reply = response.into_inner();
-                            if reply.accepted {
-                                fencing_term = reply.fencing_term;
-                                fencing_index = reply.fencing_index;
-                            } else {
-                                eprintln!("orbit-agent: heartbeat rejected: {}", reply.reason);
-                                fencing_term = 0;
-                                fencing_index = 0;
-                            }
-                        }
-                        Err(error) => eprintln!("orbit-agent: heartbeat retry: {error}"),
-                    }
+                    Err(error) => eprintln!("orbit-agent: registration retry via {address}: {error}"),
                 }
             }
-            Err(error) => eprintln!("orbit-agent: control-plane connection retry: {error}"),
+        } else {
+            sequence = sequence.saturating_add(1);
+            let (_, memory_used_bytes) = memory_sample().unwrap_or((memory_bytes, memory_bytes));
+            let (_, disk_used_bytes) = disk_sample().unwrap_or((disk_bytes, disk_bytes));
+            let heartbeat = NodeHeartbeat {
+                node_id: node_id.clone(),
+                sequence,
+                fencing_term,
+                fencing_index,
+                cpu_used_millis: cpu_used_millis(&mut prior_cpu, cpu_count),
+                memory_used_bytes,
+                disk_used_bytes,
+                healthy: true,
+            };
+            for address in &control_planes {
+                let mut client = match connect_control_plane(address).await {
+                    Ok(client) => client,
+                    Err(error) => {
+                        eprintln!("orbit-agent: control-plane {address} unavailable: {error}");
+                        continue;
+                    }
+                };
+                match client.heartbeat(Request::new(heartbeat.clone())).await {
+                    Ok(response) => {
+                        let reply = response.into_inner();
+                        if reply.accepted {
+                            fencing_term = reply.fencing_term;
+                            fencing_index = reply.fencing_index;
+                            accepted = fencing_term > 0 && fencing_index > 0;
+                            if accepted { break; }
+                        } else {
+                            eprintln!("orbit-agent: heartbeat rejected by {address}: {}", reply.reason);
+                        }
+                    }
+                    Err(error) => eprintln!("orbit-agent: heartbeat retry via {address}: {error}"),
+                }
+            }
+            if !accepted {
+                // A leader change can advance the committed cluster epoch. Re-register
+                // on the next cycle so a surviving node adopts the new leader's fence.
+                fencing_term = 0;
+                fencing_index = 0;
+            }
         }
+
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }
