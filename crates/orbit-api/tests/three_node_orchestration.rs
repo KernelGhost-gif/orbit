@@ -335,7 +335,7 @@ async fn three_node_cluster_runs_six_http_replicas_and_recovers_after_node_sigki
         initial_replicas.iter().filter(|replica| replica.phase == "running").count(),
         6
     );
-    assert!(http_ok(SocketAddr::from(([127, 0, 0, 1], 18080))).await, "host-forwarded service must return HTTP");
+    assert!(http_ok(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 18080))).await, "host-forwarded service must return HTTP");
     let dns_address = query_service_dns("web.orbit.internal").await
         .expect("service DNS must return an A record");
     assert!(
