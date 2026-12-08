@@ -966,6 +966,7 @@ impl ApiState {
                 if let Some(healthy) = healthy_generation {
                     // A replacement is now healthy. Retire old generations only
                     // after it passed process inspection and the HTTP probe.
+                    let mut old_generations_stopped = true;
                     for old in generations.iter().filter(|event| {
                         event.workload_id != healthy.workload_id && is_active_replica_phase(&event.phase)
                     }) {
@@ -997,6 +998,7 @@ impl ApiState {
                             // a dead Agent; no stale process can survive its parent.
                             true
                         };
+                        old_generations_stopped &= stopped;
                         stopping.phase = if stopped { "stopped" } else { "failed" }.to_owned();
                         stopping.fencing_term = token.term;
                         stopping.fencing_index = token.index;
@@ -1010,15 +1012,9 @@ impl ApiState {
 
                     // Transfer the requested host port after the old generation is
                     // stopped; this prevents bind conflicts during the surge phase.
-                    if deployment.host_port != 0 && replica_index == 0 {
-                        let host_owner_exists = generations.iter().any(|event| {
-                            event.workload_id != healthy.workload_id
-                                && is_active_replica_phase(&event.phase)
-                                && node_by_id.contains_key(event.node_id.as_str())
-                        });
-                        if !host_owner_exists {
-                            let Some(node) = node_by_id.get(healthy.node_id.as_str()) else { continue; };
-                            let payload = serde_json::to_vec(&StartWorkload {
+                    if deployment.host_port != 0 && replica_index == 0 && old_generations_stopped {
+                        let Some(node) = node_by_id.get(healthy.node_id.as_str()) else { continue; };
+                        let payload = serde_json::to_vec(&StartWorkload {
                                 image: deployment.image.clone(),
                                 command: deployment.command.clone(),
                                 cpu_millis: deployment.cpu_millis,
@@ -1026,22 +1022,24 @@ impl ApiState {
                                 pids_max: default_pids(),
                                 network_ip: Some(healthy.address.clone()),
                             }).unwrap_or_default();
-                            let token = self.current_fence().unwrap_or(healthy_fence(&healthy));
-                            let command = proto::ControlCommand {
-                                command_id: format!("forward-{}-{}", healthy.workload_id, token.index),
-                                workload_id: healthy.workload_id.clone(),
-                                action: "forward".to_owned(),
-                                fencing_term: token.term,
-                                fencing_index: token.index,
-                                payload,
-                                deployment_id: deployment.id.clone(),
-                                replica_index,
-                                service_name: deployment.service_name.clone(),
-                                container_port: deployment.container_port,
-                                host_port: deployment.host_port,
-                            };
-                            let _ = send_agent_command(&node.address, command).await;
-                        }
+                        let token = self.current_fence().unwrap_or(FencingToken {
+                            term: healthy.fencing_term,
+                            index: healthy.fencing_index,
+                        });
+                        let command = proto::ControlCommand {
+                            command_id: format!("forward-{}-{}", healthy.workload_id, token.index),
+                            workload_id: healthy.workload_id.clone(),
+                            action: "forward".to_owned(),
+                            fencing_term: token.term,
+                            fencing_index: token.index,
+                            payload,
+                            deployment_id: deployment.id.clone(),
+                            replica_index,
+                            service_name: deployment.service_name.clone(),
+                            container_port: deployment.container_port,
+                            host_port: deployment.host_port,
+                        };
+                        let _ = send_agent_command(&node.address, command).await;
                     }
                     continue;
                 }
