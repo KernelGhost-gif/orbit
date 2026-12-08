@@ -340,6 +340,10 @@ async fn deploy(
             disk_bytes,
             fencing_term: 0,
             fencing_index: 0,
+            command: Vec::new(),
+            service_name: String::new(),
+            container_port: 80,
+            host_port: 0,
         }),
     }).await?.into_inner();
     if !response.found {
