@@ -11,10 +11,13 @@ use orbit_consensus::{
     RaftRole,
     RequestVoteRequest,
 };
-use orbit_core::FencingToken;
+use orbit_core::{FencingToken, ResourceVector};
+use orbit_network::{forward_tcp, ServiceDns};
+use orbit_scheduler::{choose_node, NodeCapacity, Strategy, Workload};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command as TokioCommand};
+use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::Stream;
@@ -55,8 +59,21 @@ struct WorkloadRecord {
     cpu_millis: u64,
     memory_bytes: u64,
     disk_bytes: u64,
+    #[serde(default = "default_nginx_command")]
+    command: Vec<String>,
+    #[serde(default)]
+    service_name: String,
+    #[serde(default = "default_container_port")]
+    container_port: u32,
+    #[serde(default)]
+    host_port: u32,
     fencing: FencingToken,
 }
+
+fn default_nginx_command() -> Vec<String> {
+    vec!["nginx".to_owned(), "-g".to_owned(), "daemon off;".to_owned()]
+}
+fn default_container_port() -> u32 { 80 }
 
 impl WorkloadRecord {
     fn from_proto(workload: proto::WorkloadSpec) -> Result<Self, Status> {
@@ -65,13 +82,25 @@ impl WorkloadRecord {
         if workload.replicas == 0 || workload.cpu_millis == 0 || workload.memory_bytes == 0 {
             return Err(Status::invalid_argument("replicas, CPU and memory must be positive"));
         }
+        let id = workload.id;
+        let service_name = if workload.service_name.is_empty() { id.clone() } else { workload.service_name };
+        validate_name(&service_name, "service name")?;
+        let container_port = if workload.container_port == 0 { 80 } else { workload.container_port };
+        if container_port > u16::MAX as u32 || workload.host_port > u16::MAX as u32 {
+            return Err(Status::invalid_argument("service ports must be within 1..65535"));
+        }
+        let command = if workload.command.is_empty() { default_nginx_command() } else { workload.command };
         Ok(Self {
-            id: workload.id,
+            id,
             image: workload.image,
             replicas: workload.replicas,
             cpu_millis: workload.cpu_millis,
             memory_bytes: workload.memory_bytes,
             disk_bytes: workload.disk_bytes,
+            command,
+            service_name,
+            container_port,
+            host_port: workload.host_port,
             fencing: FencingToken {
                 term: workload.fencing_term,
                 index: workload.fencing_index,
@@ -89,6 +118,10 @@ impl WorkloadRecord {
             disk_bytes: self.disk_bytes,
             fencing_term: self.fencing.term,
             fencing_index: self.fencing.index,
+            command: self.command.clone(),
+            service_name: self.service_name.clone(),
+            container_port: self.container_port,
+            host_port: self.host_port,
         }
     }
 }
@@ -101,6 +134,12 @@ struct ObservedRecord {
     fencing_term: u64,
     fencing_index: u64,
     detail: String,
+    #[serde(default)]
+    deployment_id: String,
+    #[serde(default)]
+    replica_index: u32,
+    #[serde(default)]
+    address: String,
 }
 
 impl From<proto::AgentEvent> for ObservedRecord {
@@ -112,6 +151,9 @@ impl From<proto::AgentEvent> for ObservedRecord {
             fencing_term: event.fencing_term,
             fencing_index: event.fencing_index,
             detail: event.detail,
+            deployment_id: event.deployment_id,
+            replica_index: event.replica_index,
+            address: event.address,
         }
     }
 }
@@ -147,7 +189,7 @@ impl ClusterStore {
             }
             StateCommand::Observe(event) => {
                 self.observations.insert(
-                    format!("{}:{}", event.node_id, event.workload_id),
+                    format!("{}:{}", if event.deployment_id.is_empty() { &event.workload_id } else { &event.deployment_id }, event.replica_index),
                     proto::AgentEvent {
                         node_id: event.node_id,
                         workload_id: event.workload_id,
@@ -155,6 +197,9 @@ impl ClusterStore {
                         fencing_term: event.fencing_term,
                         fencing_index: event.fencing_index,
                         detail: event.detail,
+                        deployment_id: event.deployment_id,
+                        replica_index: event.replica_index,
+                        address: event.address,
                     },
                 );
             }
@@ -169,6 +214,26 @@ impl ClusterStore {
         }
     }
 
+    fn replica_statuses(&self, deployment_id: &str) -> Vec<proto::ReplicaStatus> {
+        self.observations.values()
+            .filter(|event| {
+                let owner = if event.deployment_id.is_empty() { &event.workload_id } else { &event.deployment_id };
+                owner == deployment_id
+            })
+            .map(|event| proto::ReplicaStatus {
+                deployment_id: if event.deployment_id.is_empty() { event.workload_id.clone() } else { event.deployment_id.clone() },
+                replica_index: event.replica_index,
+                workload_id: event.workload_id.clone(),
+                node_id: event.node_id.clone(),
+                phase: event.phase.clone(),
+                address: event.address.clone(),
+                fencing_term: event.fencing_term,
+                fencing_index: event.fencing_index,
+                detail: event.detail.clone(),
+            })
+            .collect()
+    }
+
     fn replay(bytes: &[u8], revision: u64) -> Result<Self, Status> {
         let mut store = Self::default();
         for line in bytes.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
@@ -180,6 +245,18 @@ impl ClusterStore {
     }
 }
 
+struct NetworkRuntime {
+    dns: ServiceDns,
+    dns_started: bool,
+    forwarders: BTreeMap<String, (Ipv4Addr, tokio::task::JoinHandle<()>)>,
+}
+
+impl Default for NetworkRuntime {
+    fn default() -> Self {
+        Self { dns: ServiceDns::default(), dns_started: false, forwarders: BTreeMap::new() }
+    }
+}
+
 #[derive(Clone)]
 pub struct ApiState {
     raft: Arc<Mutex<RaftEngine>>,
@@ -187,6 +264,8 @@ pub struct ApiState {
     desired_updates: broadcast::Sender<proto::DesiredState>,
     read_context: Arc<AtomicU64>,
     peers: Arc<BTreeMap<String, Channel>>,
+    network: Arc<AsyncMutex<NetworkRuntime>>,
+    reconcile_gate: Arc<AsyncMutex<()>>,
 }
 
 impl ApiState {
@@ -233,6 +312,8 @@ impl ApiState {
             desired_updates,
             read_context: Arc::new(AtomicU64::new(1)),
             peers: Arc::new(peers),
+            network: Arc::new(AsyncMutex::new(NetworkRuntime::default())),
+            reconcile_gate: Arc::new(AsyncMutex::new(())),
         })
     }
 
