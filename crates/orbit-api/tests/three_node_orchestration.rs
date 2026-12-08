@@ -1,0 +1,333 @@
+#![deny(warnings)]
+
+use orbit_api::proto::consensus_client::ConsensusClient;
+use orbit_api::proto::control_plane_client::ControlPlaneClient;
+use orbit_api::proto::deployment_service_client::DeploymentServiceClient;
+use orbit_api::proto::telemetry_client::TelemetryClient;
+use orbit_api::proto::{
+    CreateDeploymentRequest, ListReplicasRequest, NodeTelemetry, ReadIndexRequest,
+    ReplicaStatus, TelemetryRequest, WorkloadSpec,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{SocketAddr, TcpListener};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::process::{Child, Command};
+use tokio::time::sleep;
+use tonic::transport::{Channel, Endpoint};
+use tonic::Request;
+
+struct NodeProcess {
+    id: String,
+    grpc_address: SocketAddr,
+    agent_address: SocketAddr,
+    api: Child,
+    agent: Child,
+}
+
+fn free_address() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("reserve ephemeral TCP port");
+    listener.local_addr().expect("read ephemeral address")
+}
+
+fn temporary_root() -> PathBuf {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("wall clock")
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "orbit-orchestration-{}-{nonce:x}",
+        std::process::id()
+    ))
+}
+
+fn peer_list(self_id: &str, addresses: &BTreeMap<String, SocketAddr>) -> String {
+    addresses.iter()
+        .filter(|(id, _)| id.as_str() != self_id)
+        .map(|(id, address)| format!("{id}=http://{address}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn all_control_planes(addresses: &BTreeMap<String, SocketAddr>) -> String {
+    addresses.values()
+        .map(|address| format!("http://{address}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+async fn connect(address: SocketAddr) -> Result<Channel, tonic::transport::Error> {
+    Endpoint::from_shared(format!("http://{address}"))
+        .expect("valid endpoint")
+        .connect_timeout(Duration::from_millis(300))
+        .timeout(Duration::from_secs(3))
+        .connect()
+        .await
+}
+
+fn unix_context() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH)
+        .map_or(1, |duration| duration.as_nanos() as u64)
+        .max(1)
+}
+
+async fn wait_for_leader(
+    addresses: &BTreeMap<String, SocketAddr>,
+    timeout: Duration,
+) -> Option<String> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        for (id, address) in addresses {
+            let Ok(channel) = connect(*address).await else { continue; };
+            let mut client = ConsensusClient::new(channel);
+            let result = client.read_index(Request::new(ReadIndexRequest {
+                minimum_index: 1,
+                context: unix_context(),
+            })).await;
+            if result.is_ok_and(|response| response.into_inner().linearizable) {
+                return Some(id.clone());
+            }
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    None
+}
+
+async fn wait_for_three_nodes(address: SocketAddr, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(channel) = connect(address).await {
+            let mut client = TelemetryClient::new(channel);
+            if let Ok(response) = client.stream_telemetry(Request::new(TelemetryRequest {
+                node_id: String::new(),
+                interval_ms: 200,
+            })).await {
+                let mut stream = response.into_inner();
+                let mut seen = BTreeSet::<String>::new();
+                while Instant::now() < deadline && seen.len() < 3 {
+                    match tokio::time::timeout(Duration::from_millis(500), stream.message()).await {
+                        Ok(Ok(Some(NodeTelemetry { node_id, healthy, .. }))) if healthy => {
+                            seen.insert(node_id);
+                        }
+                        Ok(Ok(Some(_))) => {}
+                        Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
+                    }
+                }
+                if seen.len() == 3 { return true; }
+            }
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+    false
+}
+
+async fn list_replicas(address: SocketAddr) -> Result<Vec<ReplicaStatus>, tonic::Status> {
+    let channel = connect(address).await.map_err(|error| {
+        tonic::Status::unavailable(format!("connect to control plane: {error}"))
+    })?;
+    let mut client = ControlPlaneClient::new(channel);
+    Ok(client.list_replicas(Request::new(ListReplicasRequest {
+        deployment_id: "web".to_owned(),
+    })).await?.into_inner().replicas)
+}
+
+fn healthy_distribution(replicas: &[ReplicaStatus], expected_nodes: usize) -> bool {
+    let running = replicas.iter()
+        .filter(|replica| replica.phase == "running" && replica.fencing_term > 0 && replica.fencing_index > 0)
+        .collect::<Vec<_>>();
+    let nodes = running.iter().map(|replica| replica.node_id.as_str()).collect::<BTreeSet<_>>();
+    running.len() == 6 && nodes.len() == expected_nodes
+}
+
+async fn wait_for_healthy_distribution(
+    addresses: &BTreeMap<String, SocketAddr>,
+    expected_nodes: usize,
+    timeout: Duration,
+) -> Option<(String, Vec<ReplicaStatus>)> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(leader) = wait_for_leader(addresses, Duration::from_secs(2)).await {
+            if let Ok(replicas) = list_replicas(addresses[&leader]).await
+                && healthy_distribution(&replicas, expected_nodes)
+            {
+                return Some((leader, replicas));
+            }
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+    None
+}
+
+async fn create_deployment(address: SocketAddr) -> Result<u64, tonic::Status> {
+    let channel = connect(address).await.map_err(|error| {
+        tonic::Status::unavailable(format!("connect to deployment service: {error}"))
+    })?;
+    let mut client = DeploymentServiceClient::new(channel);
+    let response = client.create_deployment(Request::new(CreateDeploymentRequest {
+        workload: Some(WorkloadSpec {
+            id: "web".to_owned(),
+            image: "nginx:alpine".to_owned(),
+            replicas: 6,
+            cpu_millis: 1000,
+            memory_bytes: 256 * 1024 * 1024,
+            disk_bytes: 1,
+            fencing_term: 0,
+            fencing_index: 0,
+            command: vec!["nginx".to_owned(), "-g".to_owned(), "daemon off;".to_owned()],
+            service_name: "web".to_owned(),
+            container_port: 80,
+            host_port: 0,
+        }),
+    })).await?.into_inner();
+    if !response.found {
+        return Err(tonic::Status::internal(format!("deployment not committed: {}", response.reason)));
+    }
+    Ok(response.revision)
+}
+
+async fn kill_node(node: &mut NodeProcess) {
+    if let Some(pid) = node.agent.id() {
+        // SAFETY: PID is obtained from the direct child process handle.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL); }
+    }
+    let _ = node.agent.wait().await;
+    if let Some(pid) = node.api.id() {
+        // SAFETY: PID is obtained from the direct child process handle.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL); }
+    }
+    let _ = node.api.wait().await;
+}
+
+async fn stop_node(node: &mut NodeProcess) {
+    let _ = node.agent.kill().await;
+    let _ = node.agent.wait().await;
+    let _ = node.api.kill().await;
+    let _ = node.api.wait().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn three_node_cluster_runs_six_http_replicas_and_recovers_after_node_sigkill() {
+    if std::env::var("ORBIT_PRIVILEGED_TESTS").as_deref() != Ok("1") {
+        eprintln!("skipping real container orchestration test; requires ORBIT_PRIVILEGED_TESTS=1");
+        return;
+    }
+
+    let cli_binary = std::env::var("ORBIT_CLI_BIN")
+        .expect("ORBIT_CLI_BIN must point to the built orbit executable");
+    assert!(std::path::Path::new(&cli_binary).is_file(), "orbit executable must exist");
+    let root = temporary_root();
+    std::fs::create_dir_all(&root).expect("create cluster work root");
+    let ids = ["node-a", "node-b", "node-c"];
+    let mut api_addresses = BTreeMap::new();
+    let mut agent_addresses = BTreeMap::new();
+    for id in ids {
+        api_addresses.insert(id.to_owned(), free_address());
+        agent_addresses.insert(id.to_owned(), free_address());
+    }
+
+    let api_binary = env!("CARGO_BIN_EXE_orbit-api");
+    let agent_binary = env!("CARGO_BIN_EXE_orbit-agent");
+    let cp_list = all_control_planes(&api_addresses);
+    let mut nodes = Vec::new();
+
+    for id in ids {
+        let node_dir = root.join(id);
+        std::fs::create_dir_all(&node_dir).expect("create node directory");
+        let api = Command::new(api_binary)
+            .env("ORBIT_NODE_ID", id)
+            .env("ORBIT_RAFT_DIR", node_dir.join("raft"))
+            .env("ORBIT_AGENT_STATE", node_dir.join("agent.sqlite"))
+            .env("ORBIT_API_ADDR", "127.0.0.1:0")
+            .env("ORBIT_GRPC_ADDR", api_addresses[id].to_string())
+            .env("ORBIT_RAFT_PEERS", peer_list(id, &api_addresses))
+            .env("ORBIT_HOME", std::env::var("ORBIT_HOME").unwrap_or_else(|_| root.join("orbit-home").display().to_string()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn control-plane process");
+
+        let agent = Command::new(agent_binary)
+            .env("ORBIT_NODE_ID", id)
+            .env("ORBIT_AGENT_ADDR", agent_addresses[id].to_string())
+            .env("ORBIT_AGENT_ADVERTISE_ADDR", format!("http://{}", agent_addresses[id]))
+            .env("ORBIT_AGENT_STATE", node_dir.join("agent.sqlite"))
+            .env("ORBIT_CONTROL_PLANE_ADDRS", &cp_list)
+            .env("ORBIT_CLI_BIN", &cli_binary)
+            .env("ORBIT_HOME", std::env::var("ORBIT_HOME").unwrap_or_else(|_| root.join("orbit-home").display().to_string()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn node Agent process");
+
+        nodes.push(NodeProcess {
+            id: id.to_owned(),
+            grpc_address: api_addresses[id],
+            agent_address: agent_addresses[id],
+            api,
+            agent,
+        });
+    }
+
+    let deadline = Duration::from_secs(45);
+    let initial_leader = wait_for_leader(&api_addresses, deadline)
+        .await
+        .expect("three-node Raft cluster must elect a leader");
+    assert!(
+        wait_for_three_nodes(api_addresses[&initial_leader], Duration::from_secs(45)).await,
+        "all three real Agents must register and publish telemetry"
+    );
+
+    create_deployment(api_addresses[&initial_leader])
+        .await
+        .expect("six-replica deployment must commit through Raft");
+
+    let (healthy_leader, initial_replicas) = wait_for_healthy_distribution(
+        &api_addresses,
+        3,
+        Duration::from_secs(180),
+    ).await.expect("all six HTTP-ready replicas must be spread across three nodes");
+    assert_eq!(initial_replicas.len(), 6);
+    assert_eq!(
+        initial_replicas.iter().filter(|replica| replica.phase == "running").count(),
+        6
+    );
+
+    let failed_node = healthy_leader.clone();
+    let failed = nodes.iter_mut().find(|node| node.id == failed_node)
+        .expect("elected leader has a node/Agent process pair");
+    kill_node(failed).await;
+
+    let mut survivors = api_addresses.clone();
+    survivors.remove(&failed_node);
+    let replacement_leader = wait_for_leader(&survivors, Duration::from_secs(45))
+        .await
+        .expect("the two surviving control-plane processes must elect a new leader");
+
+    let (recovered_leader, recovered) = wait_for_healthy_distribution(
+        &survivors,
+        2,
+        Duration::from_secs(180),
+    ).await.expect("all six HTTP probes must recover on the two surviving nodes");
+    assert_eq!(recovered_leader, replacement_leader);
+    assert_eq!(recovered.len(), 6);
+    assert_eq!(
+        recovered.iter().filter(|replica| replica.phase == "running").count(),
+        6
+    );
+    assert!(
+        recovered.iter().all(|replica| replica.node_id != failed_node),
+        "no replica may remain assigned to the killed node"
+    );
+
+    for node in &mut nodes {
+        if node.id != failed_node {
+            stop_node(node).await;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
