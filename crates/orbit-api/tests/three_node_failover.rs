@@ -94,6 +94,10 @@ async fn create_deployment(address: SocketAddr) -> Result<u64, tonic::Status> {
             disk_bytes: 0,
             fencing_term: 0,
             fencing_index: 0,
+            command: Vec::new(),
+            service_name: String::new(),
+            container_port: 80,
+            host_port: 0,
         }),
     })).await?.into_inner();
     assert!(response.found, "deployment creation must return the committed object");
