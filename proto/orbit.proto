@@ -13,6 +13,7 @@ service ControlPlane {
   rpc WatchDesiredState(AgentStreamRequest) returns (stream DesiredState);
   rpc ReportObservedState(stream AgentEvent) returns (stream ControlCommand);
   rpc ListReplicas(ListReplicasRequest) returns (ReplicaList);
+  rpc ListReplicas(ListReplicasRequest) returns (ReplicaList);
 }
 service DeploymentService {
   rpc CreateDeployment(CreateDeploymentRequest) returns (DeploymentReply);
@@ -25,6 +26,7 @@ service Agent {
   rpc RenewLease(AgentLeaseRenewal) returns (AgentLeaseReply);
   rpc Execute(ControlCommand) returns (CommandResult);
   rpc StreamLogs(LogRequest) returns (stream LogEntry);
+  rpc InspectWorkload(InspectWorkloadRequest) returns (WorkloadInspection);
   rpc InspectWorkload(InspectWorkloadRequest) returns (WorkloadInspection);
 }
 service Telemetry { rpc StreamTelemetry(TelemetryRequest) returns (stream NodeTelemetry); }
@@ -51,6 +53,11 @@ message CommandResult { string command_id = 1; bool success = 2; string detail =
 message AgentLeaseRenewal { string node_id = 1; uint64 fencing_term = 2; uint64 fencing_index = 3; uint32 lease_duration_ms = 4; }
 message AgentLeaseReply { bool accepted = 1; uint64 fencing_term = 2; uint64 fencing_index = 3; uint64 lease_expires_unix_ms = 4; string reason = 5; }
 message LogRequest { string workload_id = 1; uint64 since_unix_ms = 2; }
+message InspectWorkloadRequest { string workload_id = 1; }
+message WorkloadInspection { string workload_id = 1; string state = 2; int32 pid = 3; int32 exit_code = 4; }
+message ListReplicasRequest { string deployment_id = 1; }
+message ReplicaStatus { string deployment_id = 1; uint32 replica_index = 2; string workload_id = 3; string node_id = 4; string phase = 5; string address = 6; uint64 fencing_term = 7; uint64 fencing_index = 8; string detail = 9; }
+message ReplicaList { uint64 revision = 1; repeated ReplicaStatus replicas = 2; }
 message InspectWorkloadRequest { string workload_id = 1; }
 message WorkloadInspection { string workload_id = 1; string state = 2; int32 pid = 3; int32 exit_code = 4; }
 message ListReplicasRequest { string deployment_id = 1; }
