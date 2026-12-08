@@ -323,8 +323,8 @@ async fn cluster_status(server: &str) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
-async fn deploy(
-    server: &str,
+struct DeployRequest {
+    server: String,
     app: String,
     image: String,
     replicas: u32,
@@ -335,27 +335,29 @@ async fn deploy(
     container_port: u32,
     host_port: u32,
     command: Vec<String>,
-) -> Result<(), Box<dyn std::error::Error>> {
+}
+
+async fn deploy(request: DeployRequest) -> Result<(), Box<dyn std::error::Error>> {
     use orbit_api::proto::deployment_service_client::DeploymentServiceClient;
     use orbit_api::proto::{CreateDeploymentRequest, WorkloadSpec};
 
-    let cpu_millis = parse_cpu_millis(&cpu)?;
-    let memory_bytes = parse_bytes(&memory)?;
-    let mut client = DeploymentServiceClient::connect(server.to_owned()).await?;
+    let cpu_millis = parse_cpu_millis(&request.cpu)?;
+    let memory_bytes = parse_bytes(&request.memory)?;
+    let mut client = DeploymentServiceClient::connect(request.server).await?;
     let response = client.create_deployment(CreateDeploymentRequest {
         workload: Some(WorkloadSpec {
-            id: app,
-            image,
-            replicas,
+            id: request.app,
+            image: request.image,
+            replicas: request.replicas,
             cpu_millis,
             memory_bytes,
-            disk_bytes,
+            disk_bytes: request.disk_bytes,
             fencing_term: 0,
             fencing_index: 0,
-            command,
-            service_name: service.unwrap_or_default(),
-            container_port,
-            host_port,
+            command: request.command,
+            service_name: request.service.unwrap_or_default(),
+            container_port: request.container_port,
+            host_port: request.host_port,
         }),
     }).await?.into_inner();
     if !response.found {
@@ -530,7 +532,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             run_async(register_node(&server, node_id, address))?;
         }
         Command::Deploy { app, image, replicas, cpu, memory, disk_bytes, service, container_port, host_port, command, server } => {
-            run_async(deploy(&server, app, image, replicas, cpu, memory, disk_bytes, service, container_port, host_port, command))?;
+            run_async(deploy(DeployRequest {
+                server, app, image, replicas, cpu, memory, disk_bytes, service,
+                container_port, host_port, command,
+            }))?;
         }
         Command::Service { command: ServiceCommand::List { server } } => {
             run_async(list_services(&server))?;
