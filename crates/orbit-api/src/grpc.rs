@@ -12,7 +12,7 @@ use orbit_consensus::{
     RequestVoteRequest,
 };
 use orbit_core::{FencingToken, ResourceVector};
-use orbit_network::{NetlinkRoute, ServiceDns, forward_tcp};
+use orbit_network::{NetlinkRoute, ServiceDns};
 use orbit_scheduler::{choose_node, NodeCapacity, Strategy, Workload};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -250,7 +250,6 @@ struct NetworkRuntime {
     dns_names: std::collections::BTreeSet<String>,
     dns_udp: Option<tokio::task::JoinHandle<()>>,
     dns_tcp: Option<tokio::task::JoinHandle<()>>,
-    tcp_forwarders: BTreeMap<String, (SocketAddr, tokio::task::JoinHandle<()>)>,
 }
 
 impl Default for NetworkRuntime {
@@ -260,7 +259,6 @@ impl Default for NetworkRuntime {
             dns_names: std::collections::BTreeSet::new(),
             dns_udp: None,
             dns_tcp: None,
-            tcp_forwarders: BTreeMap::new(),
         }
     }
 }
@@ -763,7 +761,6 @@ impl ApiState {
         }
 
         let mut desired_dns = BTreeMap::<String, Ipv4Addr>::new();
-        let mut desired_forwarders = BTreeMap::<String, SocketAddr>::new();
         for deployment in deployments {
             for event in observations.iter().filter(|event| {
                 (event.deployment_id == deployment.id || event.workload_id == deployment.id)
@@ -771,12 +768,6 @@ impl ApiState {
             }) {
                 let Ok(ip) = event.address.parse::<Ipv4Addr>() else { continue; };
                 desired_dns.entry(deployment.service_name.clone()).or_insert(ip);
-                if deployment.host_port != 0 && let Ok(port) = u16::try_from(deployment.host_port) {
-                    desired_forwarders.insert(
-                        format!("{}:{}", deployment.service_name, port),
-                        SocketAddr::from((ip, deployment.container_port as u16)),
-                    );
-                }
             }
         }
 
@@ -803,30 +794,6 @@ impl ApiState {
         }
         runtime.dns_names = desired_dns.keys().cloned().collect();
 
-        let stale = runtime.tcp_forwarders.keys()
-            .filter(|key| !desired_forwarders.contains_key(*key))
-            .cloned()
-            .collect::<Vec<_>>();
-        for key in stale {
-            if let Some((_, task)) = runtime.tcp_forwarders.remove(&key) {
-                task.abort();
-            }
-        }
-        for (key, target) in desired_forwarders {
-            if runtime.tcp_forwarders.get(&key).is_some_and(|(current, task)| *current == target && !task.is_finished()) {
-                continue;
-            }
-            if let Some((_, old)) = runtime.tcp_forwarders.remove(&key) {
-                old.abort();
-            }
-            let port = key.rsplit(':').next().and_then(|value| value.parse::<u16>().ok());
-            let Some(port) = port else { continue; };
-            let listen = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
-            let task = tokio::spawn(async move {
-                let _ = forward_tcp(listen, target).await;
-            });
-            runtime.tcp_forwarders.insert(key, (target, task));
-        }
     }
 
     async fn reconcile_once(&self) {
@@ -1682,6 +1649,7 @@ pub struct AgentRpc {
     node_id: String,
     store: Arc<Mutex<NodeStore>>,
     children: Arc<AsyncMutex<BTreeMap<String, Child>>>,
+    tcp_forwarders: Arc<AsyncMutex<BTreeMap<String, tokio::task::JoinHandle<()>>>>,
     command_gate: Arc<AsyncMutex<()>>,
     lease: Arc<AsyncMutex<AgentLeaseState>>,
     logs: broadcast::Sender<proto::LogEntry>,
@@ -1699,6 +1667,7 @@ impl AgentRpc {
             node_id: std::env::var("ORBIT_NODE_ID").unwrap_or_else(|_| "orbit-agent".to_owned()),
             store: Arc::new(Mutex::new(store)),
             children: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            tcp_forwarders: Arc::new(AsyncMutex::new(BTreeMap::new())),
             command_gate: Arc::new(AsyncMutex::new(())),
             lease: Arc::new(AsyncMutex::new(AgentLeaseState::default())),
             logs,
@@ -1713,6 +1682,10 @@ impl AgentRpc {
             let _ = child.wait().await;
         }
         children.clear();
+        let mut forwarders = self.tcp_forwarders.lock().await;
+        for (_, task) in std::mem::take(&mut *forwarders) {
+            task.abort();
+        }
     }
 
     pub fn start_lease_monitor(&self) {
@@ -1799,6 +1772,33 @@ impl AgentRpc {
         if let Some(mut child) = self.children.lock().await.remove(workload_id) {
             child.kill().await.map_err(|error| Status::internal(format!("kill workload: {error}")))?;
             let _ = child.wait().await;
+        }
+        if let Some(task) = self.tcp_forwarders.lock().await.remove(workload_id) {
+            task.abort();
+        }
+        Ok(())
+    }
+
+    async fn start_tcp_forwarder(
+        &self,
+        workload_id: &str,
+        host_port: u16,
+        target: SocketAddr,
+    ) -> Result<(), Status> {
+        let listener = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, host_port))).await
+            .map_err(|error| Status::unavailable(format!("bind host port {host_port}: {error}")))?;
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut incoming, _)) = listener.accept().await else { break; };
+                tokio::spawn(async move {
+                    if let Ok(mut outgoing) = TcpStream::connect(target).await {
+                        let _ = tokio::io::copy_bidirectional(&mut incoming, &mut outgoing).await;
+                    }
+                });
+            }
+        });
+        if let Some(previous) = self.tcp_forwarders.lock().await.insert(workload_id.to_owned(), task) {
+            previous.abort();
         }
         Ok(())
     }
@@ -1995,6 +1995,24 @@ impl proto::agent_server::Agent for AgentRpc {
             "stop" | "kill" => self.terminate(&command.workload_id).await,
             _ => unreachable!("action was validated above"),
         };
+        if result.is_ok() && command.action != "stop" && command.host_port != 0 {
+            let Some(specification) = start_specification.as_ref() else {
+                return Err(Status::invalid_argument("host forwarding requires a start workload payload"));
+            };
+            let address = specification.network_ip.as_deref()
+                .ok_or_else(|| Status::failed_precondition("host forwarding requires a configured container IP"))?
+                .parse::<Ipv4Addr>()
+                .map_err(|error| Status::invalid_argument(format!("invalid container IP: {error}")))?;
+            let port = u16::try_from(command.host_port)
+                .map_err(|_| Status::invalid_argument("host port is outside 1..65535"))?;
+            let target_port = u16::try_from(command.container_port)
+                .map_err(|_| Status::invalid_argument("container port is outside 1..65535"))?;
+            self.start_tcp_forwarder(
+                &command.workload_id,
+                port,
+                SocketAddr::from((address, target_port)),
+            ).await?;
+        }
         match result {
             Ok(()) => Ok(Response::new(proto::CommandResult {
                 command_id: command.command_id,
