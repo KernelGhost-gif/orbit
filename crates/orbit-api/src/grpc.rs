@@ -16,6 +16,7 @@ use orbit_network::{NetlinkRoute, ServiceDns};
 use orbit_scheduler::{choose_node, NodeCapacity, Strategy, Workload};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
@@ -189,7 +190,7 @@ impl ClusterStore {
             }
             StateCommand::Observe(event) => {
                 self.observations.insert(
-                    format!("{}:{}", if event.deployment_id.is_empty() { &event.workload_id } else { &event.deployment_id }, event.replica_index),
+                    event.workload_id.clone(),
                     proto::AgentEvent {
                         node_id: event.node_id,
                         workload_id: event.workload_id,
@@ -849,7 +850,7 @@ impl ApiState {
         let node_by_id = live_nodes.iter()
             .map(|node| (node.node_id.as_str(), node))
             .collect::<BTreeMap<_, _>>();
-        let mut existing = BTreeMap::<(String, u32), proto::AgentEvent>::new();
+        let mut existing = BTreeMap::<(String, u32), Vec<proto::AgentEvent>>::new();
         let mut used_ips = std::collections::HashSet::<Ipv4Addr>::new();
 
         for event in &observations {
@@ -858,7 +859,9 @@ impl ApiState {
             } else {
                 &event.deployment_id
             };
-            existing.insert((deployment_id.to_owned(), event.replica_index), event.clone());
+            existing.entry((deployment_id.to_owned(), event.replica_index))
+                .or_default()
+                .push(event.clone());
             if matches!(event.phase.as_str(), "starting" | "running" | "unhealthy")
                 && let Ok(address) = event.address.parse::<Ipv4Addr>()
             {
@@ -877,7 +880,7 @@ impl ApiState {
         }
 
         // Delete or scale down replicas that are no longer part of desired state.
-        for event in existing.values() {
+        for event in existing.values().flatten() {
             let desired = deployment_by_id.get(event.deployment_id.as_str())
                 .is_some_and(|deployment| event.replica_index < deployment.replicas);
             if desired || event.phase == "stopped" || event.phase == "stopping" {
