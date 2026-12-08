@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+[[bin]]
+name = "orbit-agent"
+path = "src/agent_main.rs"
+
 [dependencies]
 axum.workspace = true
 serde.workspace = true
