@@ -965,7 +965,7 @@ impl ApiState {
                 completed.fencing_term = token.term;
                 completed.fencing_index = token.index;
                 match result {
-                    Ok(response) if response.into_inner().success => {
+                    Ok(response) if response.get_ref().success => {
                         let mut healthy = false;
                         for _ in 0..20 {
                             if let Ok(mut client) = proto::agent_client::AgentClient::connect(node.address.clone()).await
