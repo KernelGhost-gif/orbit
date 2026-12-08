@@ -150,7 +150,7 @@ fn replica_workload_id(deployment: &WorkloadRecord, replica_index: u32, fingerpr
 }
 
 fn is_active_replica_phase(phase: &str) -> bool {
-    matches!(phase, "starting" | "running" | "unhealthy" | "stopping")
+    matches!(phase, "starting" | "running" | "unhealthy" | "stopping" | "failed")
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -888,7 +888,7 @@ impl ApiState {
             existing.entry((deployment_id.to_owned(), event.replica_index))
                 .or_default()
                 .push(event.clone());
-            if matches!(event.phase.as_str(), "starting" | "running" | "unhealthy")
+            if matches!(event.phase.as_str(), "starting" | "running" | "unhealthy" | "stopping" | "failed")
                 && let Ok(address) = event.address.parse::<Ipv4Addr>()
             {
                 used_ips.insert(address);
