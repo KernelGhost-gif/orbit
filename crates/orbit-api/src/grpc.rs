@@ -922,7 +922,7 @@ impl ApiState {
 async fn probe_http(address: SocketAddr) -> bool {
     let probe = async {
         let mut stream = TcpStream::connect(address).await?;
-        stream.write_all(b"GET / HTTP/1.0\r\nHost: orbit.internal\r\nConnection: close\r\n\r\n")
+        stream.write_all(b"GET / HTTP/1.0\r\nHost: orbit.internal\r\nConnection: close\r\n\r\n").await?;
         let mut response = [0_u8; 128];
         let length = stream.read(&mut response).await?;
         Ok::<bool, std::io::Error>(
