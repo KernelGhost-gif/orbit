@@ -98,6 +98,8 @@ async fn create_deployment(address: SocketAddr) -> Result<u64, tonic::Status> {
             service_name: String::new(),
             container_port: 80,
             host_port: 0,
+            max_surge: Some(1),
+            max_unavailable: Some(0),
         }),
     })).await?.into_inner();
     assert!(response.found, "deployment creation must return the committed object");
