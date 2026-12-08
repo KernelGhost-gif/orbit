@@ -68,6 +68,10 @@ struct WorkloadRecord {
     container_port: u32,
     #[serde(default)]
     host_port: u32,
+    #[serde(default = "default_max_surge")]
+    max_surge: u32,
+    #[serde(default)]
+    max_unavailable: u32,
     fencing: FencingToken,
 }
 
@@ -75,6 +79,7 @@ fn default_nginx_command() -> Vec<String> {
     vec!["nginx".to_owned(), "-g".to_owned(), "daemon off;".to_owned()]
 }
 fn default_container_port() -> u32 { 80 }
+fn default_max_surge() -> u32 { 1 }
 
 impl WorkloadRecord {
     fn from_proto(workload: proto::WorkloadSpec) -> Result<Self, Status> {
@@ -91,6 +96,11 @@ impl WorkloadRecord {
             return Err(Status::invalid_argument("service ports must be within 1..65535"));
         }
         let command = if workload.command.is_empty() { default_nginx_command() } else { workload.command };
+        let max_surge = workload.max_surge.unwrap_or(1);
+        let max_unavailable = workload.max_unavailable.unwrap_or(0);
+        if max_surge == 0 && max_unavailable == 0 {
+            return Err(Status::invalid_argument("rolling updates require max_surge or max_unavailable greater than zero"));
+        }
         Ok(Self {
             id,
             image: workload.image,
@@ -102,6 +112,8 @@ impl WorkloadRecord {
             service_name,
             container_port,
             host_port: workload.host_port,
+            max_surge,
+            max_unavailable,
             fencing: FencingToken {
                 term: workload.fencing_term,
                 index: workload.fencing_index,
@@ -123,6 +135,8 @@ impl WorkloadRecord {
             service_name: self.service_name.clone(),
             container_port: self.container_port,
             host_port: self.host_port,
+            max_surge: Some(self.max_surge),
+            max_unavailable: Some(self.max_unavailable),
         }
     }
 }
@@ -1063,6 +1077,44 @@ impl ApiState {
                             .and_then(|value| value.parse::<u64>().ok())
                             .is_some_and(|stamp| now.saturating_sub(stamp) < 5_000)
                 }) {
+                    return;
+                }
+
+                if older_active && deployment.max_surge == 0 {
+                    if deployment.max_unavailable == 0 {
+                        return;
+                    }
+                    let Some(old) = generations.iter().find(|event| {
+                        is_active_replica_phase(&event.phase) && event.workload_id != workload_id
+                    }) else { return; };
+                    let mut stopping = old.clone();
+                    stopping.phase = "stopping".to_owned();
+                    stopping.detail = format!("rollout-unavailable:{now}");
+                    let token = match self.persist(StateCommand::Observe(ObservedRecord::from(stopping.clone()))).await {
+                        Ok(token) => token,
+                        Err(_) => return,
+                    };
+                    let stopped = if let Some(old_node) = node_by_id.get(old.node_id.as_str()) {
+                        let stop = proto::ControlCommand {
+                            command_id: format!("unavailable-stop-{}-{}", old.workload_id, token.index),
+                            workload_id: old.workload_id.clone(),
+                            action: "stop".to_owned(),
+                            fencing_term: token.term,
+                            fencing_index: token.index,
+                            payload: Vec::new(),
+                            deployment_id: deployment.id.clone(),
+                            replica_index,
+                            service_name: String::new(),
+                            container_port: 0,
+                            host_port: 0,
+                        };
+                        send_agent_command(&old_node.address, stop).await.is_ok_and(|result| result.success)
+                    } else { true };
+                    stopping.phase = if stopped { "stopped" } else { "failed" }.to_owned();
+                    stopping.fencing_term = token.term;
+                    stopping.fencing_index = token.index;
+                    stopping.detail = format!("retry:{now}:max_surge=0 rollout step");
+                    let _ = self.persist(StateCommand::Observe(ObservedRecord::from(stopping))).await;
                     return;
                 }
 
