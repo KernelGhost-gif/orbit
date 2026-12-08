@@ -746,6 +746,7 @@ impl ApiState {
         &self,
         deployments: &[WorkloadRecord],
         observations: &[proto::AgentEvent],
+        live_nodes: &[NodeRecord],
     ) {
         let is_leader = self.raft.lock()
             .map(|raft| raft.role() == RaftRole::Leader)
@@ -761,10 +762,12 @@ impl ApiState {
         }
 
         let mut desired_dns = BTreeMap::<String, Ipv4Addr>::new();
+        let live_node_ids = live_nodes.iter().map(|node| node.node_id.as_str()).collect::<std::collections::BTreeSet<_>>();
         for deployment in deployments {
             for event in observations.iter().filter(|event| {
                 (event.deployment_id == deployment.id || event.workload_id == deployment.id)
                     && event.phase == "running"
+                    && live_node_ids.contains(event.node_id.as_str())
             }) {
                 let Ok(ip) = event.address.parse::<Ipv4Addr>() else { continue; };
                 desired_dns.entry(deployment.service_name.clone()).or_insert(ip);
@@ -789,10 +792,11 @@ impl ApiState {
         for (service, address) in &desired_dns {
             let _ = runtime.dns.register(&format!("{service}.orbit.internal"), *address);
         }
-        for stale in runtime.dns_names.difference(&desired_dns.keys().cloned().collect()) {
+        let desired_names = desired_dns.keys().cloned().collect::<std::collections::BTreeSet<_>>();
+        for stale in runtime.dns_names.difference(&desired_names) {
             let _ = runtime.dns.remove(&format!("{stale}.orbit.internal"));
         }
-        runtime.dns_names = desired_dns.keys().cloned().collect();
+        runtime.dns_names = desired_names;
 
     }
 
@@ -815,7 +819,7 @@ impl ApiState {
         let live_nodes = nodes.into_iter()
             .filter(|node| node.healthy && now.saturating_sub(node.last_seen_unix_ms) <= 15_000)
             .collect::<Vec<_>>();
-        self.sync_service_network(&deployments, &observations).await;
+        self.sync_service_network(&deployments, &observations, &live_nodes).await;
         if live_nodes.is_empty() { return; }
 
         let mut capacities = live_nodes.iter().map(|node| NodeCapacity {
@@ -946,7 +950,7 @@ impl ApiState {
                     if event.phase == "starting"
                         && event.detail.strip_prefix("starting:")
                             .and_then(|value| value.parse::<u64>().ok())
-                            .is_some_and(|stamp| now.saturating_sub(stamp) < 20_000)
+                            .is_some_and(|stamp| now.saturating_sub(stamp) < 60_000)
                     {
                         continue;
                     }
@@ -1043,7 +1047,7 @@ impl ApiState {
                 match result {
                     Ok(response) if response.get_ref().success => {
                         let mut healthy = false;
-                        for _ in 0..20 {
+                        for _ in 0..60 {
                             if let Ok(mut client) = proto::agent_client::AgentClient::connect(node.address.clone()).await
                                 && let Ok(inspection) = client.inspect_workload(Request::new(proto::InspectWorkloadRequest {
                                     workload_id: workload_id.clone(),
