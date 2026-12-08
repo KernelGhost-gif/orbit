@@ -20,8 +20,6 @@ use tonic::Request;
 
 struct NodeProcess {
     id: String,
-    grpc_address: SocketAddr,
-    agent_address: SocketAddr,
     api: Child,
     agent: Child,
 }
@@ -266,8 +264,6 @@ async fn three_node_cluster_runs_six_http_replicas_and_recovers_after_node_sigki
 
         nodes.push(NodeProcess {
             id: id.to_owned(),
-            grpc_address: api_addresses[id],
-            agent_address: agent_addresses[id],
             api,
             agent,
         });
