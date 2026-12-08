@@ -188,15 +188,46 @@ async fn wait_for_healthy_distribution(
     timeout: Duration,
 ) -> Option<(String, Vec<ReplicaStatus>)> {
     let deadline = Instant::now() + timeout;
+    let mut last_snapshot = String::from("no leader or no replica response");
+    let mut last_report = Instant::now();
     while Instant::now() < deadline {
-        if let Some(leader) = wait_for_leader(addresses, Duration::from_secs(2)).await
-            && let Ok(replicas) = list_replicas(addresses[&leader]).await
-            && healthy_distribution(&replicas, expected_nodes)
-        {
-            return Some((leader, replicas));
+        if let Some(leader) = wait_for_leader(addresses, Duration::from_secs(2)).await {
+            match list_replicas(addresses[&leader]).await {
+                Ok(replicas) => {
+                    let running = replicas.iter().filter(|replica| replica.phase == "running").count();
+                    let nodes = replicas.iter()
+                        .filter(|replica| replica.phase == "running")
+                        .map(|replica| replica.node_id.clone())
+                        .collect::<BTreeSet<_>>();
+                    last_snapshot = format!(
+                        "leader={leader}; replicas=[{}]",
+                        replicas.iter().map(|replica| format!(
+                            "r{}:{}:{}@{}:{} fence={}:{}",
+                            replica.replica_index,
+                            replica.workload_id,
+                            replica.phase,
+                            replica.node_id,
+                            replica.address,
+                            replica.fencing_term,
+                            replica.fencing_index
+                        )).collect::<Vec<_>>().join(", ")
+                    );
+                    if healthy_distribution(&replicas, expected_nodes) {
+                        return Some((leader, replicas));
+                    }
+                    if last_report.elapsed() >= Duration::from_secs(10) {
+                        eprintln!("orchestration waiting: running={running}/6 nodes={}/{} {last_snapshot}", nodes.len(), expected_nodes);
+                        last_report = Instant::now();
+                    }
+                }
+                Err(error) => {
+                    last_snapshot = format!("leader={leader} ListReplicas error: {error}");
+                }
+            }
         }
         sleep(Duration::from_millis(250)).await;
     }
+    eprintln!("orchestration deadline expired: {last_snapshot}");
     None
 }
 
