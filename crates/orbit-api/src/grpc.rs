@@ -922,7 +922,7 @@ impl ApiState {
 async fn probe_http(address: SocketAddr) -> bool {
     let probe = async {
         let mut stream = TcpStream::connect(address).await?;
-        stream.write_all(b"GET / HTTP/1.0\\r\\nHost: orbit.internal\\r\\nConnection: close\\r\\n\\r\\n").await?;
+        stream.write_all(b"GET / HTTP/1.0\r\nHost: orbit.internal\r\nConnection: close\r\n\r\n")
         let mut response = [0_u8; 128];
         let length = stream.read(&mut response).await?;
         Ok::<bool, std::io::Error>(
@@ -1317,6 +1317,7 @@ impl proto::control_plane_server::ControlPlane for ControlPlaneRpc {
                         cpu_millis: workload.cpu_millis,
                         memory_bytes: workload.memory_bytes,
                         pids_max: default_pids(),
+                        network_ip: None,
                     }) {
                         Ok(payload) => payload,
                         Err(_) => continue,
@@ -1328,6 +1329,11 @@ impl proto::control_plane_server::ControlPlane for ControlPlaneRpc {
                         fencing_term: committed.term,
                         fencing_index: committed.index,
                         payload,
+                        deployment_id: event.deployment_id,
+                        replica_index: event.replica_index,
+                        service_name: String::new(),
+                        container_port: 0,
+                        host_port: 0,
                     };
                     if sender.send(Ok(command)).await.is_err() { break; }
                 }
@@ -1454,6 +1460,8 @@ struct StartWorkload {
     memory_bytes: u64,
     #[serde(default = "default_pids")]
     pids_max: u64,
+    #[serde(default)]
+    network_ip: Option<String>,
 }
 
 fn default_command() -> Vec<String> { vec!["/bin/sh".to_owned()] }
@@ -1600,14 +1608,25 @@ impl AgentRpc {
             return Err(Status::invalid_argument("command and resource limits must be positive"));
         }
         self.terminate(workload_id).await?;
-        let mut child = TokioCommand::new(&self.orbit_binary)
+        let mut command = TokioCommand::new(&self.orbit_binary);
+        command
             .arg("run")
             .arg("--cpu")
             .arg(format!("{}.{:03}", specification.cpu_millis / 1000, specification.cpu_millis % 1000))
             .arg("--memory")
             .arg(specification.memory_bytes.to_string())
             .arg("--pids")
-            .arg(specification.pids_max.to_string())
+            .arg(specification.pids_max.to_string());
+        if let Some(address) = &specification.network_ip {
+            address.parse::<Ipv4Addr>()
+                .map_err(|error| Status::invalid_argument(format!("invalid replica IPv4 address: {error}")))?;
+            command
+                .arg("--network-ip").arg(address)
+                .arg("--network-bridge").arg("orbit0")
+                .arg("--network-gateway").arg("10.88.0.1")
+                .arg("--network-prefix").arg("24");
+        }
+        let mut child = command
             .arg(&specification.image)
             .arg("--")
             .args(&specification.command)
@@ -2002,6 +2021,11 @@ mod agent_lease_tests {
             fencing_term: 3,
             fencing_index: 21,
             payload: Vec::new(),
+            deployment_id: "api".to_owned(),
+            replica_index: 0,
+            service_name: String::new(),
+            container_port: 0,
+            host_port: 0,
         };
         let result = <AgentRpc as proto::agent_server::Agent>::execute(
             &agent,
@@ -2021,6 +2045,11 @@ mod agent_lease_tests {
             fencing_term: 3,
             fencing_index: 20,
             payload: Vec::new(),
+            deployment_id: "api".to_owned(),
+            replica_index: 0,
+            service_name: String::new(),
+            container_port: 0,
+            host_port: 0,
         };
         let rejected = <AgentRpc as proto::agent_server::Agent>::execute(
             &agent,
