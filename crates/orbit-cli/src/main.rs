@@ -82,6 +82,18 @@ enum Command {
         memory: String,
         #[arg(long, default_value_t = 0)]
         disk_bytes: u64,
+        #[arg(long)]
+        service: Option<String>,
+        #[arg(long, default_value_t = 80)]
+        container_port: u32,
+        #[arg(long, default_value_t = 0)]
+        host_port: u32,
+        #[arg(long, default_value_t = 1)]
+        max_surge: u32,
+        #[arg(long, default_value_t = 0)]
+        max_unavailable: u32,
+        #[arg(long, value_delimiter = ',')]
+        command: Vec<String>,
         #[arg(long, default_value = "http://127.0.0.1:9090")]
         server: String,
     },
@@ -315,31 +327,45 @@ async fn cluster_status(server: &str) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
-async fn deploy(
-    server: &str,
+struct DeployRequest {
+    server: String,
     app: String,
     image: String,
     replicas: u32,
     cpu: String,
     memory: String,
     disk_bytes: u64,
-) -> Result<(), Box<dyn std::error::Error>> {
+    service: Option<String>,
+    container_port: u32,
+    host_port: u32,
+    max_surge: u32,
+    max_unavailable: u32,
+    command: Vec<String>,
+}
+
+async fn deploy(request: DeployRequest) -> Result<(), Box<dyn std::error::Error>> {
     use orbit_api::proto::deployment_service_client::DeploymentServiceClient;
     use orbit_api::proto::{CreateDeploymentRequest, WorkloadSpec};
 
-    let cpu_millis = parse_cpu_millis(&cpu)?;
-    let memory_bytes = parse_bytes(&memory)?;
-    let mut client = DeploymentServiceClient::connect(server.to_owned()).await?;
+    let cpu_millis = parse_cpu_millis(&request.cpu)?;
+    let memory_bytes = parse_bytes(&request.memory)?;
+    let mut client = DeploymentServiceClient::connect(request.server).await?;
     let response = client.create_deployment(CreateDeploymentRequest {
         workload: Some(WorkloadSpec {
-            id: app,
-            image,
-            replicas,
+            id: request.app,
+            image: request.image,
+            replicas: request.replicas,
             cpu_millis,
             memory_bytes,
-            disk_bytes,
+            disk_bytes: request.disk_bytes,
             fencing_term: 0,
             fencing_index: 0,
+            command: request.command,
+            service_name: request.service.unwrap_or_default(),
+            container_port: request.container_port,
+            host_port: request.host_port,
+            max_surge: Some(request.max_surge),
+            max_unavailable: Some(request.max_unavailable),
         }),
     }).await?.into_inner();
     if !response.found {
@@ -354,14 +380,25 @@ async fn deploy(
 }
 
 async fn list_services(server: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use orbit_api::proto::control_plane_client::ControlPlaneClient;
     use orbit_api::proto::deployment_service_client::DeploymentServiceClient;
-    use orbit_api::proto::ListDeploymentsRequest;
+    use orbit_api::proto::{ListDeploymentsRequest, ListReplicasRequest};
 
     let mut client = DeploymentServiceClient::connect(server.to_owned()).await?;
     let response = client.list_deployments(ListDeploymentsRequest { minimum_revision: 0 }).await?.into_inner();
     println!("services at revision {}:", response.revision);
+    let mut control = ControlPlaneClient::connect(server.to_owned()).await?;
     for workload in response.workloads {
-        println!("{}\t{}\treplicas={}", workload.id, workload.image, workload.replicas);
+        println!("{}\t{}\tdesired={}", workload.id, workload.image, workload.replicas);
+        let replicas = control.list_replicas(ListReplicasRequest {
+            deployment_id: workload.id.clone(),
+        }).await?.into_inner();
+        for replica in replicas.replicas {
+            println!(
+                "  replica={}\t{}\t{}\t{}",
+                replica.replica_index, replica.phase, replica.node_id, replica.address
+            );
+        }
     }
     Ok(())
 }
@@ -502,8 +539,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::Node { command: NodeCommand::Join { node_id, address, server } } => {
             run_async(register_node(&server, node_id, address))?;
         }
-        Command::Deploy { app, image, replicas, cpu, memory, disk_bytes, server } => {
-            run_async(deploy(&server, app, image, replicas, cpu, memory, disk_bytes))?;
+        Command::Deploy { app, image, replicas, cpu, memory, disk_bytes, service, container_port, host_port, max_surge, max_unavailable, command, server } => {
+            run_async(deploy(DeployRequest {
+                server, app, image, replicas, cpu, memory, disk_bytes, service,
+                container_port, host_port, max_surge, max_unavailable, command,
+            }))?;
         }
         Command::Service { command: ServiceCommand::List { server } } => {
             run_async(list_services(&server))?;
