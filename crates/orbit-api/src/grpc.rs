@@ -12,7 +12,6 @@ use orbit_consensus::{
     RequestVoteRequest,
 };
 use orbit_core::{FencingToken, ResourceVector};
-use orbit_network::{forward_tcp, ServiceDns};
 use orbit_scheduler::{choose_node, NodeCapacity, Strategy, Workload};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -23,7 +22,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command as TokioCommand};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex};
@@ -245,18 +244,6 @@ impl ClusterStore {
     }
 }
 
-struct NetworkRuntime {
-    dns: ServiceDns,
-    dns_started: bool,
-    forwarders: BTreeMap<String, (Ipv4Addr, tokio::task::JoinHandle<()>)>,
-}
-
-impl Default for NetworkRuntime {
-    fn default() -> Self {
-        Self { dns: ServiceDns::default(), dns_started: false, forwarders: BTreeMap::new() }
-    }
-}
-
 #[derive(Clone)]
 pub struct ApiState {
     raft: Arc<Mutex<RaftEngine>>,
@@ -264,7 +251,6 @@ pub struct ApiState {
     desired_updates: broadcast::Sender<proto::DesiredState>,
     read_context: Arc<AtomicU64>,
     peers: Arc<BTreeMap<String, Channel>>,
-    network: Arc<AsyncMutex<NetworkRuntime>>,
     reconcile_gate: Arc<AsyncMutex<()>>,
 }
 
@@ -312,7 +298,6 @@ impl ApiState {
             desired_updates,
             read_context: Arc::new(AtomicU64::new(1)),
             peers: Arc::new(peers),
-            network: Arc::new(AsyncMutex::new(NetworkRuntime::default())),
             reconcile_gate: Arc::new(AsyncMutex::new(())),
         })
     }
@@ -324,15 +309,21 @@ impl ApiState {
     }
 
     pub fn start_driver(&self) {
-        if self.peers.is_empty() {
-            return;
-        }
         let state = self.clone();
         tokio::spawn(async move {
-            let mut timer = tokio::time::interval(Duration::from_millis(40));
+            let mut consensus_timer = tokio::time::interval(Duration::from_millis(40));
+            let mut reconcile_timer = tokio::time::interval(Duration::from_millis(500));
             loop {
-                timer.tick().await;
-                state.drive_consensus_once().await;
+                tokio::select! {
+                    _ = consensus_timer.tick() => {
+                        if !state.peers.is_empty() {
+                            state.drive_consensus_once().await;
+                        }
+                    }
+                    _ = reconcile_timer.tick() => {
+                        state.reconcile_once().await;
+                    }
+                }
             }
         });
     }
@@ -626,7 +617,11 @@ impl ApiState {
                 StateCommand::Heartbeat(node) => {
                     node.fencing = FencingToken { term: expected_term, index: expected_index };
                 }
-                StateCommand::DeleteDeployment(_) | StateCommand::Observe(_) => {}
+                StateCommand::Observe(event) => {
+                    event.fencing_term = expected_term;
+                    event.fencing_index = expected_index;
+                }
+                StateCommand::DeleteDeployment(_) => {}
             }
             payload = serde_json::to_vec(&command)
                 .map_err(|error| Status::internal(format!("encode state command: {error}")))?;
@@ -725,6 +720,227 @@ impl ApiState {
             .map_err(|_| Status::internal("cluster store mutex poisoned"))?;
         Ok(store.nodes.values().cloned().collect())
     }
+
+    async fn reconcile_once(&self) {
+        let _gate = self.reconcile_gate.lock().await;
+        let is_leader = self.raft.lock()
+            .map(|raft| raft.role() == RaftRole::Leader)
+            .unwrap_or(false);
+        if !is_leader { return; }
+
+        let (nodes, deployments, observations) = {
+            let Ok(store) = self.store.lock() else { return; };
+            (
+                store.nodes.values().cloned().collect::<Vec<_>>(),
+                store.deployments.values().cloned().collect::<Vec<_>>(),
+                store.observations.values().cloned().collect::<Vec<_>>(),
+            )
+        };
+        let now = unix_time_ms();
+        let live_nodes = nodes.into_iter()
+            .filter(|node| node.healthy && now.saturating_sub(node.last_seen_unix_ms) <= 15_000)
+            .collect::<Vec<_>>();
+        if live_nodes.is_empty() { return; }
+
+        let mut capacities = live_nodes.iter().map(|node| NodeCapacity {
+            id: node.node_id.clone(),
+            capacity: ResourceVector {
+                cpu_millis: u64::from(node.cpu_count).saturating_mul(1000).max(1),
+                memory_bytes: node.memory_bytes.max(1),
+                disk_bytes: node.disk_bytes.max(1),
+            },
+            used: ResourceVector::default(),
+            cpu_utilization_millis: node.cpu_used_millis,
+            latency_micros: 0,
+            healthy: true,
+            priority: 0,
+            anti_affinity_keys: std::collections::HashSet::new(),
+        }).collect::<Vec<_>>();
+
+        let deployment_by_id = deployments.iter()
+            .map(|deployment| (deployment.id.as_str(), deployment))
+            .collect::<BTreeMap<_, _>>();
+        let node_by_id = live_nodes.iter()
+            .map(|node| (node.node_id.as_str(), node))
+            .collect::<BTreeMap<_, _>>();
+        let mut existing = BTreeMap::<(String, u32), proto::AgentEvent>::new();
+        let mut used_ips = std::collections::HashSet::<Ipv4Addr>::new();
+
+        for event in &observations {
+            let deployment_id = if event.deployment_id.is_empty() {
+                event.workload_id.split("-r").next().unwrap_or(&event.workload_id)
+            } else {
+                &event.deployment_id
+            };
+            existing.insert((deployment_id.to_owned(), event.replica_index), event.clone());
+            if matches!(event.phase.as_str(), "starting" | "running" | "unhealthy")
+                && let Ok(address) = event.address.parse::<Ipv4Addr>()
+            {
+                used_ips.insert(address);
+            }
+            if matches!(event.phase.as_str(), "starting" | "running" | "unhealthy")
+                && let Some(deployment) = deployment_by_id.get(deployment_id)
+                && let Some(capacity) = capacities.iter_mut().find(|capacity| capacity.id == event.node_id)
+            {
+                capacity.used = capacity.used.saturating_add(ResourceVector {
+                    cpu_millis: deployment.cpu_millis,
+                    memory_bytes: deployment.memory_bytes,
+                    disk_bytes: deployment.disk_bytes,
+                });
+            }
+        }
+
+        for deployment in &deployments {
+            for replica_index in 0..deployment.replicas {
+                let replica_key = (deployment.id.clone(), replica_index);
+                let workload_id = format!("{}-r{}", deployment.id, replica_index);
+                if let Some(event) = existing.get(&replica_key)
+                    && event.phase == "running"
+                    && node_by_id.contains_key(event.node_id.as_str())
+                {
+                    let node = node_by_id[event.node_id.as_str()];
+                    if let Ok(mut client) = proto::agent_client::AgentClient::connect(node.address.clone()).await {
+                        let inspection = client.inspect_workload(Request::new(proto::InspectWorkloadRequest {
+                            workload_id: workload_id.clone(),
+                        })).await;
+                        if let Ok(inspection) = inspection
+                            && inspection.into_inner().state == "running"
+                            && let Ok(ip) = event.address.parse::<Ipv4Addr>()
+                            && probe_http(SocketAddr::from((ip, deployment.container_port as u16))).await
+                        {
+                            continue;
+                        }
+                    }
+                }
+
+                if let Some(event) = existing.get(&replica_key)
+                    && event.phase == "starting"
+                    && let Some(timestamp) = event.detail.strip_prefix("starting:")
+                    && timestamp.parse::<u64>().is_ok_and(|stamp| now.saturating_sub(stamp) < 20_000)
+                {
+                    continue;
+                }
+
+                let request = Workload {
+                    resources: ResourceVector {
+                        cpu_millis: deployment.cpu_millis,
+                        memory_bytes: deployment.memory_bytes,
+                        disk_bytes: deployment.disk_bytes,
+                    },
+                    anti_affinity_key: None,
+                    priority: 0,
+                };
+                let placement = match choose_node(&request, &capacities, Strategy::Spread) {
+                    Ok(placement) => placement,
+                    Err(_) => return,
+                };
+                let Some(node) = live_nodes.iter().find(|node| node.node_id == placement.node_id) else { continue; };
+                if let Some(capacity) = capacities.iter_mut().find(|capacity| capacity.id == placement.node_id) {
+                    capacity.used = capacity.used.saturating_add(request.resources);
+                }
+                let Some(ip) = allocate_replica_ip(&mut used_ips) else { return; };
+                let starting = proto::AgentEvent {
+                    node_id: node.node_id.clone(),
+                    workload_id: workload_id.clone(),
+                    phase: "starting".to_owned(),
+                    fencing_term: 0,
+                    fencing_index: 0,
+                    detail: format!("starting:{now}"),
+                    deployment_id: deployment.id.clone(),
+                    replica_index,
+                    address: ip.to_string(),
+                };
+                let token = match self.persist(StateCommand::Observe(ObservedRecord::from(starting.clone()))).await {
+                    Ok(token) => token,
+                    Err(_) => return,
+                };
+                let payload = match serde_json::to_vec(&StartWorkload {
+                    image: deployment.image.clone(),
+                    command: deployment.command.clone(),
+                    cpu_millis: deployment.cpu_millis,
+                    memory_bytes: deployment.memory_bytes,
+                    pids_max: default_pids(),
+                    network_ip: Some(ip.to_string()),
+                }) {
+                    Ok(payload) => payload,
+                    Err(_) => continue,
+                };
+                let command = proto::ControlCommand {
+                    command_id: format!("start-{}-{}-{}", deployment.id, replica_index, token.index),
+                    workload_id: workload_id.clone(),
+                    action: "start".to_owned(),
+                    fencing_term: token.term,
+                    fencing_index: token.index,
+                    payload,
+                    deployment_id: deployment.id.clone(),
+                    replica_index,
+                    service_name: deployment.service_name.clone(),
+                    container_port: deployment.container_port,
+                    host_port: if replica_index == 0 { deployment.host_port } else { 0 },
+                };
+                let result = match proto::agent_client::AgentClient::connect(node.address.clone()).await {
+                    Ok(mut client) => client.execute(Request::new(command)).await,
+                    Err(error) => Err(Status::unavailable(format!("connect to agent {}: {error}", node.node_id))),
+                };
+                let mut completed = starting;
+                completed.fencing_term = token.term;
+                completed.fencing_index = token.index;
+                match result {
+                    Ok(response) if response.into_inner().success => {
+                        let mut healthy = false;
+                        for _ in 0..20 {
+                            if let Ok(mut client) = proto::agent_client::AgentClient::connect(node.address.clone()).await
+                                && let Ok(inspection) = client.inspect_workload(Request::new(proto::InspectWorkloadRequest {
+                                    workload_id: workload_id.clone(),
+                                })).await
+                                && inspection.into_inner().state == "running"
+                                && probe_http(SocketAddr::from((ip, deployment.container_port as u16))).await
+                            {
+                                healthy = true;
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        }
+                        completed.phase = if healthy { "running" } else { "unhealthy" }.to_owned();
+                        completed.detail = if healthy { "HTTP health probe passed".to_owned() } else { "HTTP health probe did not become healthy".to_owned() };
+                    }
+                    Ok(response) => {
+                        completed.phase = "failed".to_owned();
+                        completed.detail = response.into_inner().detail;
+                    }
+                    Err(error) => {
+                        completed.phase = "failed".to_owned();
+                        completed.detail = error.to_string();
+                    }
+                }
+                let _ = self.persist(StateCommand::Observe(ObservedRecord::from(completed))).await;
+            }
+        }
+    }
+}
+
+async fn probe_http(address: SocketAddr) -> bool {
+    let probe = async {
+        let mut stream = TcpStream::connect(address).await?;
+        stream.write_all(b"GET / HTTP/1.0\\r\\nHost: orbit.internal\\r\\nConnection: close\\r\\n\\r\\n").await?;
+        let mut response = [0_u8; 128];
+        let length = stream.read(&mut response).await?;
+        Ok::<bool, std::io::Error>(
+            response[..length].starts_with(b"HTTP/1.1 2")
+                || response[..length].starts_with(b"HTTP/1.0 2")
+                || response[..length].starts_with(b"HTTP/1.1 3")
+                || response[..length].starts_with(b"HTTP/1.0 3")
+        )
+    };
+    tokio::time::timeout(Duration::from_secs(2), probe)
+        .await
+        .is_ok_and(|result| result.unwrap_or(false))
+}
+
+fn allocate_replica_ip(used: &mut std::collections::HashSet<Ipv4Addr>) -> Option<Ipv4Addr> {
+    (2_u8..=254)
+        .map(|last| Ipv4Addr::new(10, 88, 0, last))
+        .find(|address| used.insert(*address))
 }
 
 async fn renew_agent_lease(
