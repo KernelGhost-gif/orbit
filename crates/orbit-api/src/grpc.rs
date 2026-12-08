@@ -1999,7 +1999,7 @@ impl proto::agent_server::Agent for AgentRpc {
 
         let result = match command.action.as_str() {
             "start" | "run" | "restart" => {
-                self.start(&command.workload_id, start_specification.expect("validated start payload")).await
+                self.start(&command.workload_id, start_specification.clone().expect("validated start payload")).await
             }
             "stop" | "kill" => self.terminate(&command.workload_id).await,
             _ => unreachable!("action was validated above"),
