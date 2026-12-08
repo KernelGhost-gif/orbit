@@ -12,6 +12,7 @@ use orbit_consensus::{
     RequestVoteRequest,
 };
 use orbit_core::{FencingToken, ResourceVector};
+use orbit_network::{NetlinkRoute, ServiceDns, forward_tcp};
 use orbit_scheduler::{choose_node, NodeCapacity, Strategy, Workload};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -244,6 +245,26 @@ impl ClusterStore {
     }
 }
 
+struct NetworkRuntime {
+    dns: ServiceDns,
+    dns_names: std::collections::BTreeSet<String>,
+    dns_udp: Option<tokio::task::JoinHandle<()>>,
+    dns_tcp: Option<tokio::task::JoinHandle<()>>,
+    tcp_forwarders: BTreeMap<String, (SocketAddr, tokio::task::JoinHandle<()>)>,
+}
+
+impl Default for NetworkRuntime {
+    fn default() -> Self {
+        Self {
+            dns: ServiceDns::default(),
+            dns_names: std::collections::BTreeSet::new(),
+            dns_udp: None,
+            dns_tcp: None,
+            tcp_forwarders: BTreeMap::new(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ApiState {
     raft: Arc<Mutex<RaftEngine>>,
@@ -252,6 +273,7 @@ pub struct ApiState {
     read_context: Arc<AtomicU64>,
     peers: Arc<BTreeMap<String, Channel>>,
     reconcile_gate: Arc<AsyncMutex<()>>,
+    network: Arc<AsyncMutex<NetworkRuntime>>,
 }
 
 impl ApiState {
@@ -299,6 +321,7 @@ impl ApiState {
             read_context: Arc::new(AtomicU64::new(1)),
             peers: Arc::new(peers),
             reconcile_gate: Arc::new(AsyncMutex::new(())),
+            network: Arc::new(AsyncMutex::new(NetworkRuntime::default())),
         })
     }
 
@@ -721,6 +744,91 @@ impl ApiState {
         Ok(store.nodes.values().cloned().collect())
     }
 
+    async fn sync_service_network(
+        &self,
+        deployments: &[WorkloadRecord],
+        observations: &[proto::AgentEvent],
+    ) {
+        let is_leader = self.raft.lock()
+            .map(|raft| raft.role() == RaftRole::Leader)
+            .unwrap_or(false);
+        if !is_leader { return; }
+
+        let bridge = match NetlinkRoute::open() {
+            Ok(route) => route,
+            Err(_) => return,
+        };
+        if bridge.ensure_bridge("orbit0", Ipv4Addr::new(10, 88, 0, 1), 24).is_err() {
+            return;
+        }
+
+        let mut desired_dns = BTreeMap::<String, Ipv4Addr>::new();
+        let mut desired_forwarders = BTreeMap::<String, SocketAddr>::new();
+        for deployment in deployments {
+            for event in observations.iter().filter(|event| {
+                (event.deployment_id == deployment.id || event.workload_id == deployment.id)
+                    && event.phase == "running"
+            }) {
+                let Ok(ip) = event.address.parse::<Ipv4Addr>() else { continue; };
+                desired_dns.entry(deployment.service_name.clone()).or_insert(ip);
+                if deployment.host_port != 0 && let Ok(port) = u16::try_from(deployment.host_port) {
+                    desired_forwarders.insert(
+                        format!("{}:{}", deployment.service_name, port),
+                        SocketAddr::from((ip, deployment.container_port as u16)),
+                    );
+                }
+            }
+        }
+
+        let mut runtime = self.network.lock().await;
+        let dns_address = SocketAddr::from((Ipv4Addr::new(10, 88, 0, 1), 53));
+        if runtime.dns_udp.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {
+            let dns = runtime.dns.clone();
+            runtime.dns_udp = Some(tokio::spawn(async move {
+                let _ = dns.serve_udp(dns_address).await;
+            }));
+        }
+        if runtime.dns_tcp.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {
+            let dns = runtime.dns.clone();
+            runtime.dns_tcp = Some(tokio::spawn(async move {
+                let _ = dns.serve_tcp(dns_address).await;
+            }));
+        }
+
+        for (service, address) in &desired_dns {
+            let _ = runtime.dns.register(&format!("{service}.orbit.internal"), *address);
+        }
+        for stale in runtime.dns_names.difference(&desired_dns.keys().cloned().collect()) {
+            let _ = runtime.dns.remove(&format!("{stale}.orbit.internal"));
+        }
+        runtime.dns_names = desired_dns.keys().cloned().collect();
+
+        let stale = runtime.tcp_forwarders.keys()
+            .filter(|key| !desired_forwarders.contains_key(*key))
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in stale {
+            if let Some((_, task)) = runtime.tcp_forwarders.remove(&key) {
+                task.abort();
+            }
+        }
+        for (key, target) in desired_forwarders {
+            if runtime.tcp_forwarders.get(&key).is_some_and(|(current, task)| *current == target && !task.is_finished()) {
+                continue;
+            }
+            if let Some((_, old)) = runtime.tcp_forwarders.remove(&key) {
+                old.abort();
+            }
+            let port = key.rsplit(':').next().and_then(|value| value.parse::<u16>().ok());
+            let Some(port) = port else { continue; };
+            let listen = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+            let task = tokio::spawn(async move {
+                let _ = forward_tcp(listen, target).await;
+            });
+            runtime.tcp_forwarders.insert(key, (target, task));
+        }
+    }
+
     async fn reconcile_once(&self) {
         let _gate = self.reconcile_gate.lock().await;
         let is_leader = self.raft.lock()
@@ -740,6 +848,7 @@ impl ApiState {
         let live_nodes = nodes.into_iter()
             .filter(|node| node.healthy && now.saturating_sub(node.last_seen_unix_ms) <= 15_000)
             .collect::<Vec<_>>();
+        self.sync_service_network(&deployments, &observations).await;
         if live_nodes.is_empty() { return; }
 
         let mut capacities = live_nodes.iter().map(|node| NodeCapacity {
