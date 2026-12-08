@@ -58,9 +58,9 @@ fn disk_sample() -> Option<(u64, u64)> {
     }
     // SAFETY: statvfs succeeded and initialized the output structure.
     let stats = unsafe { stats.assume_init() };
-    let block_size = stats.f_frsize as u64;
-    let total = (stats.f_blocks as u64).saturating_mul(block_size);
-    let available = (stats.f_bavail as u64).saturating_mul(block_size);
+    let block_size = stats.f_frsize;
+    let total = stats.f_blocks.saturating_mul(block_size);
+    let available = stats.f_bavail.saturating_mul(block_size);
     Some((total, total.saturating_sub(available)))
 }
 
@@ -69,10 +69,11 @@ fn cpu_used_millis(previous: &mut Option<CpuSample>, cpu_count: u32) -> u64 {
     let result = previous.map_or(0, |prior| {
         let total = current.total.saturating_sub(prior.total);
         let idle = current.idle.saturating_sub(prior.idle);
-        if total == 0 { 0 } else {
-            u64::from(cpu_count).saturating_mul(1000)
-                .saturating_mul(total.saturating_sub(idle)) / total
-        }
+        u64::from(cpu_count)
+            .saturating_mul(1000)
+            .saturating_mul(total.saturating_sub(idle))
+            .checked_div(total)
+            .unwrap_or(0)
     });
     *previous = Some(current);
     result
