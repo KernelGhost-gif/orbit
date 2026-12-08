@@ -935,51 +935,137 @@ impl ApiState {
         for deployment in &deployments {
             for replica_index in 0..deployment.replicas {
                 let replica_key = (deployment.id.clone(), replica_index);
-                let workload_id = format!("{}-r{}", deployment.id, replica_index);
                 let fingerprint = format!(
-                    "image={} command={} cpu={} memory={} disk={}",
+                    "image={} command={} cpu={} memory={} disk={} port={}",
                     deployment.image,
                     deployment.command.join(" "),
                     deployment.cpu_millis,
                     deployment.memory_bytes,
-                    deployment.disk_bytes
+                    deployment.disk_bytes,
+                    deployment.container_port
                 );
-                if let Some(event) = existing.get(&replica_key)
-                    && event.phase == "running"
-                    && event.detail == fingerprint
-                    && node_by_id.contains_key(event.node_id.as_str())
-                {
-                    let node = node_by_id[event.node_id.as_str()];
-                    if let Ok(mut client) = proto::agent_client::AgentClient::connect(node.address.clone()).await {
-                        let inspection = client.inspect_workload(Request::new(proto::InspectWorkloadRequest {
-                            workload_id: workload_id.clone(),
-                        })).await;
-                        if let Ok(inspection) = inspection
-                            && inspection.into_inner().state == "running"
-                            && let Ok(ip) = event.address.parse::<Ipv4Addr>()
-                            && probe_http(SocketAddr::from((ip, deployment.container_port as u16))).await
-                        {
-                            continue;
-                        }
+                let workload_id = replica_workload_id(deployment, replica_index, &fingerprint);
+                let generations = existing.get(&replica_key).cloned().unwrap_or_default();
+
+                let mut healthy_generation = None;
+                for event in generations.iter().filter(|event| event.workload_id == workload_id && event.phase == "running") {
+                    let Some(node) = node_by_id.get(event.node_id.as_str()) else { continue; };
+                    let Ok(mut client) = proto::agent_client::AgentClient::connect(node.address.clone()).await else { continue; };
+                    let Ok(inspection) = client.inspect_workload(Request::new(proto::InspectWorkloadRequest {
+                        workload_id: workload_id.clone(),
+                    })).await else { continue; };
+                    if inspection.into_inner().state == "running"
+                        && let Ok(ip) = event.address.parse::<Ipv4Addr>()
+                        && probe_http(SocketAddr::from((ip, deployment.container_port as u16))).await
+                    {
+                        healthy_generation = Some(event.clone());
+                        break;
                     }
                 }
 
-                if let Some(event) = existing.get(&replica_key) {
-                    let retry_stamp = event.detail.strip_prefix("retry:")
-                        .and_then(|value| value.split(':').next())
-                        .and_then(|value| value.parse::<u64>().ok());
-                    if event.phase == "starting"
+                if let Some(healthy) = healthy_generation {
+                    // A replacement is now healthy. Retire old generations only
+                    // after it passed process inspection and the HTTP probe.
+                    for old in generations.iter().filter(|event| {
+                        event.workload_id != healthy.workload_id && is_active_replica_phase(&event.phase)
+                    }) {
+                        let mut stopping = old.clone();
+                        stopping.phase = "stopping".to_owned();
+                        stopping.detail = format!("rollout-stop:{now}");
+                        let token = match self.persist(StateCommand::Observe(ObservedRecord::from(stopping.clone()))).await {
+                            Ok(token) => token,
+                            Err(_) => return,
+                        };
+                        let stopped = if let Some(old_node) = node_by_id.get(old.node_id.as_str()) {
+                            let command = proto::ControlCommand {
+                                command_id: format!("rollout-stop-{}-{}", old.workload_id, token.index),
+                                workload_id: old.workload_id.clone(),
+                                action: "stop".to_owned(),
+                                fencing_term: token.term,
+                                fencing_index: token.index,
+                                payload: Vec::new(),
+                                deployment_id: deployment.id.clone(),
+                                replica_index,
+                                service_name: String::new(),
+                                container_port: 0,
+                                host_port: 0,
+                            };
+                            send_agent_command(&old_node.address, command).await
+                                .is_ok_and(|result| result.success)
+                        } else {
+                            // Node lease expiry is the final fencing boundary for
+                            // a dead Agent; no stale process can survive its parent.
+                            true
+                        };
+                        stopping.phase = if stopped { "stopped" } else { "failed" }.to_owned();
+                        stopping.fencing_term = token.term;
+                        stopping.fencing_index = token.index;
+                        stopping.detail = if stopped {
+                            "retired after healthy surge replacement".to_owned()
+                        } else {
+                            format!("retry:{now}:old generation stop failed")
+                        };
+                        let _ = self.persist(StateCommand::Observe(ObservedRecord::from(stopping))).await;
+                    }
+
+                    // Transfer the requested host port after the old generation is
+                    // stopped; this prevents bind conflicts during the surge phase.
+                    if deployment.host_port != 0 && replica_index == 0 {
+                        let host_owner_exists = generations.iter().any(|event| {
+                            event.workload_id != healthy.workload_id
+                                && is_active_replica_phase(&event.phase)
+                                && node_by_id.contains_key(event.node_id.as_str())
+                        });
+                        if !host_owner_exists {
+                            let Some(node) = node_by_id.get(healthy.node_id.as_str()) else { continue; };
+                            let payload = serde_json::to_vec(&StartWorkload {
+                                image: deployment.image.clone(),
+                                command: deployment.command.clone(),
+                                cpu_millis: deployment.cpu_millis,
+                                memory_bytes: deployment.memory_bytes,
+                                pids_max: default_pids(),
+                                network_ip: Some(healthy.address.clone()),
+                            }).unwrap_or_default();
+                            let token = self.current_fence().unwrap_or(healthy_fence(&healthy));
+                            let command = proto::ControlCommand {
+                                command_id: format!("forward-{}-{}", healthy.workload_id, token.index),
+                                workload_id: healthy.workload_id.clone(),
+                                action: "forward".to_owned(),
+                                fencing_term: token.term,
+                                fencing_index: token.index,
+                                payload,
+                                deployment_id: deployment.id.clone(),
+                                replica_index,
+                                service_name: deployment.service_name.clone(),
+                                container_port: deployment.container_port,
+                                host_port: deployment.host_port,
+                            };
+                            let _ = send_agent_command(&node.address, command).await;
+                        }
+                    }
+                    continue;
+                }
+
+                let current_events = generations.iter()
+                    .filter(|event| event.workload_id == workload_id)
+                    .collect::<Vec<_>>();
+                if current_events.iter().any(|event| {
+                    event.phase == "starting"
                         && event.detail.strip_prefix("starting:")
                             .and_then(|value| value.parse::<u64>().ok())
                             .is_some_and(|stamp| now.saturating_sub(stamp) < 60_000)
-                    {
-                        continue;
-                    }
-                    if matches!(event.phase.as_str(), "failed" | "unhealthy")
-                        && retry_stamp.is_some_and(|stamp| now.saturating_sub(stamp) < 5_000)
-                    {
-                        continue;
-                    }
+                }) {
+                    // One replacement at a time bounds the surge to one replica.
+                    return;
+                }
+                if current_events.iter().any(|event| {
+                    matches!(event.phase.as_str(), "failed" | "unhealthy")
+                        && event.detail.strip_prefix("retry:")
+                            .and_then(|value| value.split(':').next())
+                            .and_then(|value| value.parse::<u64>().ok())
+                            .is_some_and(|stamp| now.saturating_sub(stamp) < 5_000)
+                }) {
+                    return;
                 }
 
                 let request = Workload {
@@ -988,7 +1074,7 @@ impl ApiState {
                         memory_bytes: deployment.memory_bytes,
                         disk_bytes: deployment.disk_bytes,
                     },
-                    anti_affinity_key: None,
+                    anti_affinity_key: Some(format!("{}-r{}", deployment.id, replica_index)),
                     priority: 0,
                 };
                 let placement = match choose_node(&request, &capacities, Strategy::Spread) {
@@ -1000,6 +1086,10 @@ impl ApiState {
                     capacity.used = capacity.used.saturating_add(request.resources);
                 }
                 let Some(ip) = allocate_replica_ip(&mut used_ips) else { return; };
+                let older_active = generations.iter().any(|event| {
+                    is_active_replica_phase(&event.phase) && event.workload_id != workload_id
+                });
+                let initial_host_port = if older_active { 0 } else { deployment.host_port };
                 let starting = proto::AgentEvent {
                     node_id: node.node_id.clone(),
                     workload_id: workload_id.clone(),
@@ -1015,25 +1105,6 @@ impl ApiState {
                     Ok(token) => token,
                     Err(_) => return,
                 };
-                if let Some(previous) = existing.get(&replica_key)
-                    && previous.node_id != node.node_id
-                    && let Some(previous_node) = live_nodes.iter().find(|candidate| candidate.node_id == previous.node_id)
-                {
-                    let stop = proto::ControlCommand {
-                        command_id: format!("move-stop-{}-{}", workload_id, token.index),
-                        workload_id: workload_id.clone(),
-                        action: "stop".to_owned(),
-                        fencing_term: token.term,
-                        fencing_index: token.index,
-                        payload: Vec::new(),
-                        deployment_id: deployment.id.clone(),
-                        replica_index,
-                        service_name: String::new(),
-                        container_port: 0,
-                        host_port: 0,
-                    };
-                    let _ = send_agent_command(&previous_node.address, stop).await;
-                }
                 let payload = match serde_json::to_vec(&StartWorkload {
                     image: deployment.image.clone(),
                     command: deployment.command.clone(),
@@ -1056,7 +1127,7 @@ impl ApiState {
                     replica_index,
                     service_name: deployment.service_name.clone(),
                     container_port: deployment.container_port,
-                    host_port: if replica_index == 0 { deployment.host_port } else { 0 },
+                    host_port: initial_host_port,
                 };
                 let result = match proto::agent_client::AgentClient::connect(node.address.clone()).await {
                     Ok(mut client) => client.execute(Request::new(command)).await,
@@ -1083,7 +1154,7 @@ impl ApiState {
                         }
                         completed.phase = if healthy { "running" } else { "unhealthy" }.to_owned();
                         completed.detail = if healthy {
-                            fingerprint
+                            fingerprint.clone()
                         } else {
                             format!("retry:{now}:HTTP health probe did not become healthy")
                         };
@@ -1097,7 +1168,13 @@ impl ApiState {
                         completed.detail = format!("retry:{now}:{error}");
                     }
                 }
+                let healthy = completed.phase == "running";
                 let _ = self.persist(StateCommand::Observe(ObservedRecord::from(completed))).await;
+                if !healthy || older_active {
+                    // Break after one surge replacement; the next reconcile will
+                    // health-check it and retire its previous generation.
+                    return;
+                }
             }
         }
     }
