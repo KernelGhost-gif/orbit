@@ -379,13 +379,13 @@ async fn list_services(server: &str) -> Result<(), Box<dyn std::error::Error>> {
     println!("services at revision {}:", response.revision);
     let mut control = ControlPlaneClient::connect(server.to_owned()).await?;
     for workload in response.workloads {
-        println!("{}\\t{}\\tdesired={}", workload.id, workload.image, workload.replicas);
+        println!("{}\t{}\tdesired={}", workload.id, workload.image, workload.replicas);
         let replicas = control.list_replicas(ListReplicasRequest {
             deployment_id: workload.id.clone(),
         }).await?.into_inner();
         for replica in replicas.replicas {
             println!(
-                "  replica={}\\t{}\\t{}\\t{}",
+                "  replica={}\t{}\t{}\t{}",
                 replica.replica_index, replica.phase, replica.node_id, replica.address
             );
         }
