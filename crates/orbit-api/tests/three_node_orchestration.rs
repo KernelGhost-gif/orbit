@@ -200,7 +200,7 @@ async fn wait_for_healthy_distribution(
     None
 }
 
-async fn create_deployment(address: SocketAddr) -> Result<u64, tonic::Status> {
+async fn create_deployment(address: SocketAddr, host_port: u16) -> Result<u64, tonic::Status> {
     let channel = connect(address).await.map_err(|error| {
         tonic::Status::unavailable(format!("connect to deployment service: {error}"))
     })?;
@@ -218,7 +218,7 @@ async fn create_deployment(address: SocketAddr) -> Result<u64, tonic::Status> {
             command: vec!["nginx".to_owned(), "-g".to_owned(), "daemon off;".to_owned()],
             service_name: "web".to_owned(),
             container_port: 80,
-            host_port: 18080,
+            host_port: u32::from(host_port),
         }),
     })).await?.into_inner();
     if !response.found {
@@ -228,14 +228,18 @@ async fn create_deployment(address: SocketAddr) -> Result<u64, tonic::Status> {
 }
 
 async fn kill_node(node: &mut NodeProcess) {
-    if let Some(pid) = node.agent.id() {
+    if let Some(raw_pid) = node.agent.id()
+        && let Ok(pid) = libc::pid_t::try_from(raw_pid)
+    {
         // SAFETY: PID is obtained from the direct child process handle.
-        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL); }
+        unsafe { libc::kill(pid, libc::SIGKILL); }
     }
     let _ = node.agent.wait().await;
-    if let Some(pid) = node.api.id() {
+    if let Some(raw_pid) = node.api.id()
+        && let Ok(pid) = libc::pid_t::try_from(raw_pid)
+    {
         // SAFETY: PID is obtained from the direct child process handle.
-        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL); }
+        unsafe { libc::kill(pid, libc::SIGKILL); }
     }
     let _ = node.api.wait().await;
 }
@@ -321,7 +325,8 @@ async fn three_node_cluster_runs_six_http_replicas_and_recovers_after_node_sigki
         "all three real Agents must register and publish telemetry"
     );
 
-    create_deployment(api_addresses[&initial_leader])
+    let host_port = free_address().port();
+    create_deployment(api_addresses[&initial_leader], host_port)
         .await
         .expect("six-replica deployment must commit through Raft");
 
@@ -335,7 +340,7 @@ async fn three_node_cluster_runs_six_http_replicas_and_recovers_after_node_sigki
         initial_replicas.iter().filter(|replica| replica.phase == "running").count(),
         6
     );
-    assert!(http_ok(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 18080))).await, "host-forwarded service must return HTTP");
+    assert!(http_ok(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, host_port))).await, "host-forwarded service must return HTTP");
     let dns_address = query_service_dns("web.orbit.internal").await
         .expect("service DNS must return an A record");
     assert!(
@@ -369,7 +374,7 @@ async fn three_node_cluster_runs_six_http_replicas_and_recovers_after_node_sigki
         recovered.iter().all(|replica| replica.node_id != failed_node),
         "no replica may remain assigned to the killed node"
     );
-    assert!(http_ok(SocketAddr::from(([127, 0, 0, 1], 18080))).await, "host-forwarded service must recover after node SIGKILL");
+    assert!(http_ok(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, host_port))).await, "host-forwarded service must recover after node SIGKILL");
     let recovered_dns = query_service_dns("web.orbit.internal").await
         .expect("service DNS must remain available after leader loss");
     assert!(
