@@ -284,16 +284,15 @@ fn child_mount_setup(config: &ChildConfig) -> io::Result<()> {
     mount_proc(&merged.join("proc"))?;
     mount_sys_read_only(&merged.join("sys"))?;
 
-    if config.dns_server.is_some() {
-        // This container has its own network namespace. Lower only that namespace's
-        // privileged-port threshold so workloads can bind conventional service ports
-        // (for example nginx:80) after the runtime drops every capability. This does
-        // not alter the host network namespace or grant CAP_NET_BIND_SERVICE.
-        fs::write(
-            merged.join("proc/sys/net/ipv4/ip_unprivileged_port_start"),
-            b"0\n",
-        )?;
-    }
+    // Every ORBIT container has a private network namespace, even when no
+    // host veth is attached. Lower only that namespace's privileged-port threshold
+    // so workloads can bind conventional service ports (for example nginx:80)
+    // after the runtime drops every capability. This does not alter the host
+    // network namespace or grant CAP_NET_BIND_SERVICE.
+    fs::write(
+        merged.join("proc/sys/net/ipv4/ip_unprivileged_port_start"),
+        b"0\n",
+    )?;
 
     if let Some(dns_server) = config.dns_server {
         let etc = ensure_mount_directory(&merged, Path::new("etc"))?;
