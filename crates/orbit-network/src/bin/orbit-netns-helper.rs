@@ -203,8 +203,21 @@ fn run_low_port_http_server() -> Result<(), Box<dyn std::error::Error>> {
     let effective_capabilities = status.lines()
         .find_map(|line| line.strip_prefix("CapEff:\t"))
         .ok_or("container effective capability set is missing")?;
-    if u64::from_str_radix(effective_capabilities, 16)? != 0 {
-        return Err("low-port regression helper unexpectedly retained Linux capabilities".into());
+    const EXPECTED_CAPABILITY_MASK: u64 = (1 << 0) | (1 << 6) | (1 << 7);
+    let effective = u64::from_str_radix(effective_capabilities, 16)?;
+    if effective != EXPECTED_CAPABILITY_MASK {
+        return Err(format!(
+            "container effective capability set {effective:#x} differs from the minimal CHOWN/SETGID/SETUID baseline {EXPECTED_CAPABILITY_MASK:#x}"
+        ).into());
+    }
+    let bounding_capabilities = status.lines()
+        .find_map(|line| line.strip_prefix("CapBnd:\t"))
+        .ok_or("container capability bounding set is missing")?;
+    let bounding = u64::from_str_radix(bounding_capabilities, 16)?;
+    if bounding != EXPECTED_CAPABILITY_MASK {
+        return Err(format!(
+            "container capability bounding set {bounding:#x} differs from the minimal baseline {EXPECTED_CAPABILITY_MASK:#x}"
+        ).into());
     }
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 80))?;
     let (mut stream, _) = listener.accept()?;
