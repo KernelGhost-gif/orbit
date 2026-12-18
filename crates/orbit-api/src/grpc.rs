@@ -15,6 +15,7 @@ use orbit_core::{FencingToken, ResourceVector};
 use orbit_network::{NetlinkRoute, ServiceDns};
 use orbit_scheduler::{choose_node, NodeCapacity, Strategy, Workload};
 use serde::{Deserialize, Serialize};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::fs;
@@ -409,22 +410,37 @@ impl ApiState {
         };
 
         if let Some(request) = pre_vote {
+            // Issue every peer request concurrently and consume replies as they
+            // arrive. Waiting for a dead peer before contacting a live voter can
+            // exceed the 250–550 ms election window and prevent a quorum.
+            let mut pending = FuturesUnordered::new();
+            for (peer, channel) in self.peers.iter().map(|(peer, channel)| {
+                (peer.clone(), channel.clone())
+            }) {
+                let prospective_term = request.prospective_term;
+                let candidate_id = request.candidate_id.clone();
+                let last_log_index = request.last_log_index;
+                let last_log_term = request.last_log_term;
+                pending.push(async move {
+                    let mut client = proto::consensus_client::ConsensusClient::new(channel);
+                    let response = client.request_vote(Request::new(proto::VoteRequest {
+                        term: prospective_term,
+                        candidate_id,
+                        last_log_index,
+                        last_log_term,
+                        pre_vote: true,
+                    })).await;
+                    (peer, response)
+                });
+            }
+
             let mut election = None;
-            for (peer, channel) in self.peers.iter() {
-                let mut client = proto::consensus_client::ConsensusClient::new(channel.clone());
-                let response = client.request_vote(Request::new(proto::VoteRequest {
-                    term: request.prospective_term,
-                    candidate_id: request.candidate_id.clone(),
-                    last_log_index: request.last_log_index,
-                    last_log_term: request.last_log_term,
-                    pre_vote: true,
-                })).await;
+            while let Some((peer, response)) = pending.next().await {
                 let Ok(response) = response else { continue; };
                 let response = response.into_inner();
                 let result = match self.raft.lock() {
                     Ok(mut raft) => raft.record_pre_vote_response(
-                        peer,
-                        request.prospective_term,
+                        &peer,
                         &orbit_consensus::PreVoteResponse {
                             term: response.term,
                             vote_granted: response.vote_granted,
@@ -440,26 +456,46 @@ impl ApiState {
             }
 
             if let Some(vote_request) = election {
-                for (peer, channel) in self.peers.iter() {
-                    let mut client = proto::consensus_client::ConsensusClient::new(channel.clone());
-                    let response = client.request_vote(Request::new(proto::VoteRequest {
-                        term: vote_request.term,
-                        candidate_id: vote_request.candidate_id.clone(),
-                        last_log_index: vote_request.last_log_index,
-                        last_log_term: vote_request.last_log_term,
-                        pre_vote: false,
-                    })).await;
+                let mut votes = FuturesUnordered::new();
+                for (peer, channel) in self.peers.iter().map(|(peer, channel)| {
+                    (peer.clone(), channel.clone())
+                }) {
+                    let term = vote_request.term;
+                    let candidate_id = vote_request.candidate_id.clone();
+                    let last_log_index = vote_request.last_log_index;
+                    let last_log_term = vote_request.last_log_term;
+                    votes.push(async move {
+                        let mut client = proto::consensus_client::ConsensusClient::new(channel);
+                        let response = client.request_vote(Request::new(proto::VoteRequest {
+                            term,
+                            candidate_id,
+                            last_log_index,
+                            last_log_term,
+                            pre_vote: false,
+                        })).await;
+                        (peer, response)
+                    });
+                }
+
+                while let Some((peer, response)) = votes.next().await {
                     let Ok(response) = response else { continue; };
                     let response = response.into_inner();
-                    if let Ok(mut raft) = self.raft.lock() {
-                        let _ = raft.record_vote_response(
-                            peer,
-                            &orbit_consensus::RequestVoteResponse {
-                                term: response.term,
-                                vote_granted: response.vote_granted,
-                            },
-                            unix_time_ms(),
-                        );
+                    let became_leader = match self.raft.lock() {
+                        Ok(mut raft) => {
+                            let _ = raft.record_vote_response(
+                                &peer,
+                                &orbit_consensus::RequestVoteResponse {
+                                    term: response.term,
+                                    vote_granted: response.vote_granted,
+                                },
+                                unix_time_ms(),
+                            );
+                            raft.role() == RaftRole::Leader
+                        }
+                        Err(_) => return,
+                    };
+                    if became_leader {
+                        break;
                     }
                 }
             }
@@ -473,82 +509,143 @@ impl ApiState {
     }
 
     async fn replicate_round(&self) {
-        for (peer, channel) in self.peers.iter() {
-            let request = {
-                let raft = match self.raft.lock() {
-                    Ok(raft) => raft,
-                    Err(_) => return,
-                };
-                raft.append_entries_for(peer, 128)
-            };
+        enum PeerReplicationResult {
+            Append(orbit_consensus::AppendEntriesResponse),
+            Snapshot { index: u64, accepted: bool },
+        }
 
-            match request {
-                Ok(request) => {
-                    let wire = proto::AppendEntriesRequest {
-                        term: request.term,
-                        leader_id: request.leader_id,
-                        previous_log_index: request.previous_log_index,
-                        previous_log_term: request.previous_log_term,
-                        entries: request.entries.into_iter().map(|entry| proto::LogEntry {
-                            term: entry.term,
-                            index: entry.index,
-                            crc32: crc32fast::hash(&entry.payload),
-                            command: entry.payload,
-                            workload_id: String::new(),
-                            timestamp_unix_ms: 0,
-                        }).collect(),
-                        leader_commit: request.leader_commit,
+        let (term, required_remote_acks) = match self.raft.lock() {
+            Ok(raft) if raft.role() == RaftRole::Leader => (
+                raft.current_term(),
+                raft.quorum_size().saturating_sub(1),
+            ),
+            _ => return,
+        };
+        if required_remote_acks == 0 {
+            return;
+        }
+
+        let mut pending = FuturesUnordered::new();
+        for (peer, channel) in self.peers.iter().map(|(peer, channel)| {
+            (peer.clone(), channel.clone())
+        }) {
+            let state = self.clone();
+            pending.push(async move {
+                let request = {
+                    let raft = match state.raft.lock() {
+                        Ok(raft) => raft,
+                        Err(_) => return (peer, None),
                     };
-                    let mut client = proto::consensus_client::ConsensusClient::new(channel.clone());
-                    let Ok(response) = client.append_entries(Request::new(wire)).await else { continue; };
-                    let response = response.into_inner();
-                    if let Ok(mut raft) = self.raft.lock() {
-                        let _ = raft.record_append_response(
-                            peer,
-                            &orbit_consensus::AppendEntriesResponse {
-                                term: response.term,
-                                success: response.success,
-                                match_index: response.match_index,
-                                conflict_index: response.conflict_index,
-                                conflict_term: response.conflict_term,
-                            },
-                        );
+                    raft.append_entries_for(&peer, 128)
+                };
+
+                let result = match request {
+                    Ok(request) => {
+                        let wire = proto::AppendEntriesRequest {
+                            term: request.term,
+                            leader_id: request.leader_id,
+                            previous_log_index: request.previous_log_index,
+                            previous_log_term: request.previous_log_term,
+                            entries: request.entries.into_iter().map(|entry| proto::LogEntry {
+                                term: entry.term,
+                                index: entry.index,
+                                crc32: crc32fast::hash(&entry.payload),
+                                command: entry.payload,
+                                workload_id: String::new(),
+                                timestamp_unix_ms: 0,
+                            }).collect(),
+                            leader_commit: request.leader_commit,
+                        };
+                        let mut client = proto::consensus_client::ConsensusClient::new(channel);
+                        client.append_entries(Request::new(wire)).await.ok().map(|response| {
+                            PeerReplicationResult::Append({
+                                let response = response.into_inner();
+                                orbit_consensus::AppendEntriesResponse {
+                                    term: response.term,
+                                    success: response.success,
+                                    match_index: response.match_index,
+                                    conflict_index: response.conflict_index,
+                                    conflict_term: response.conflict_term,
+                                }
+                            })
+                        })
                     }
-                }
-                Err(orbit_consensus::RaftError::InvalidSnapshot(_)) => {
-                    let snapshot = {
-                        let raft = match self.raft.lock() {
-                            Ok(raft) => raft,
-                            Err(_) => return,
+                    Err(orbit_consensus::RaftError::InvalidSnapshot(_)) => {
+                        let snapshot = {
+                            let raft = match state.raft.lock() {
+                                Ok(raft) => raft,
+                                Err(_) => return (peer, None),
+                            };
+                            let chunks = match raft.snapshot_chunks(0, 64 * 1024) {
+                                Ok(chunks) => chunks,
+                                Err(_) => return (peer, None),
+                            };
+                            (raft.id().to_owned(), raft.snapshot().last_included_index, chunks)
                         };
-                        let snapshot = raft.snapshot();
-                        let chunks = match raft.snapshot_chunks(0, 64 * 1024) {
-                            Ok(chunks) => chunks,
-                            Err(_) => continue,
-                        };
-                        (raft.id().to_owned(), snapshot.last_included_index, chunks)
+                        let (leader_id, last_included_index, chunks) = snapshot;
+                        let wire_chunks = chunks.into_iter().map(move |chunk| proto::SnapshotChunk {
+                            term: chunk.term,
+                            last_included_index: chunk.last_included_index,
+                            last_included_term: chunk.last_included_term,
+                            offset: chunk.offset,
+                            data: chunk.data,
+                            done: chunk.done,
+                            total_length: chunk.total_length,
+                            checksum: chunk.checksum,
+                            leader_id: leader_id.clone(),
+                        });
+                        let mut client = proto::consensus_client::ConsensusClient::new(channel);
+                        client.install_snapshot(tokio_stream::iter(wire_chunks)).await.ok().map(|response| {
+                            PeerReplicationResult::Snapshot {
+                                index: last_included_index,
+                                accepted: response.into_inner().accepted,
+                            }
+                        })
+                    }
+                    Err(_) => None,
+                };
+                (peer, result)
+            });
+        }
+
+        let mut acknowledged = 0_usize;
+        while let Some((peer, result)) = pending.next().await {
+            let Some(result) = result else { continue; };
+            let current_term_ack = match result {
+                PeerReplicationResult::Append(response) => {
+                    let acknowledged = response.success && response.term == term;
+                    let mut raft = match self.raft.lock() {
+                        Ok(raft) => raft,
+                        Err(_) => return,
                     };
-                    let (leader_id, last_included_index, chunks) = snapshot;
-                    let wire_chunks = chunks.into_iter().map(move |chunk| proto::SnapshotChunk {
-                        term: chunk.term,
-                        last_included_index: chunk.last_included_index,
-                        last_included_term: chunk.last_included_term,
-                        offset: chunk.offset,
-                        data: chunk.data,
-                        done: chunk.done,
-                        total_length: chunk.total_length,
-                        checksum: chunk.checksum,
-                        leader_id: leader_id.clone(),
-                    });
-                    let mut client = proto::consensus_client::ConsensusClient::new(channel.clone());
-                    let Ok(response) = client.install_snapshot(tokio_stream::iter(wire_chunks)).await else { continue; };
-                    if response.into_inner().accepted
-                        && let Ok(mut raft) = self.raft.lock()
-                    {
-                        let _ = raft.record_snapshot_response(peer, last_included_index);
+                    let _ = raft.record_append_response(&peer, &response);
+                    if raft.role() != RaftRole::Leader || raft.current_term() != term {
+                        return;
                     }
+                    acknowledged
                 }
-                Err(_) => continue,
+                PeerReplicationResult::Snapshot { index, accepted } => {
+                    let mut raft = match self.raft.lock() {
+                        Ok(raft) => raft,
+                        Err(_) => return,
+                    };
+                    if accepted {
+                        let _ = raft.record_snapshot_response(&peer, index);
+                    }
+                    if raft.role() != RaftRole::Leader || raft.current_term() != term {
+                        return;
+                    }
+                    accepted
+                }
+            };
+            if current_term_ack {
+                acknowledged = acknowledged.saturating_add(1);
+                if acknowledged >= required_remote_acks {
+                    // We have a current-term majority. Drop any slower/dead peer
+                    // futures instead of letting one unreachable voter stall
+                    // commits, ReadIndex callers, or the next heartbeat tick.
+                    break;
+                }
             }
         }
     }
@@ -607,25 +704,40 @@ impl ApiState {
             return Err(Status::unavailable("no remote voters are configured"));
         }
 
-        for (peer, channel) in self.peers.iter() {
+        let peers = self.peers.iter().map(|(peer, channel)| {
+            (peer.clone(), channel.clone())
+        }).collect::<Vec<_>>();
+        let mut heartbeats = Vec::with_capacity(peers.len());
+        let mut snapshot_required = false;
+        for (peer, channel) in &peers {
             let heartbeat = {
                 let raft = self.raft.lock()
                     .map_err(|_| Status::internal("Raft mutex poisoned"))?;
                 raft.heartbeat_for(peer)
             };
-            let heartbeat = match heartbeat {
-                Ok(request) => request,
-                Err(orbit_consensus::RaftError::InvalidSnapshot(_)) => {
-                    self.replicate_round().await;
+            match heartbeat {
+                Ok(heartbeat) => heartbeats.push((peer.clone(), channel.clone(), heartbeat)),
+                Err(orbit_consensus::RaftError::InvalidSnapshot(_)) => snapshot_required = true,
+                Err(_) => {}
+            }
+        }
+        if snapshot_required {
+            self.replicate_round().await;
+            heartbeats.clear();
+            for (peer, channel) in &peers {
+                let heartbeat = {
                     let raft = self.raft.lock()
                         .map_err(|_| Status::internal("Raft mutex poisoned"))?;
-                    match raft.heartbeat_for(peer) {
-                        Ok(request) => request,
-                        Err(_) => continue,
-                    }
+                    raft.heartbeat_for(peer)
+                };
+                if let Ok(heartbeat) = heartbeat {
+                    heartbeats.push((peer.clone(), channel.clone(), heartbeat));
                 }
-                Err(_) => continue,
-            };
+            }
+        }
+
+        let mut pending = FuturesUnordered::new();
+        for (peer, channel, heartbeat) in heartbeats {
             let wire = proto::AppendEntriesRequest {
                 term: heartbeat.term,
                 leader_id: heartbeat.leader_id,
@@ -634,8 +746,15 @@ impl ApiState {
                 entries: Vec::new(),
                 leader_commit: heartbeat.leader_commit,
             };
-            let mut client = proto::consensus_client::ConsensusClient::new(channel.clone());
-            let Ok(response) = client.append_entries(Request::new(wire)).await else { continue; };
+            pending.push(async move {
+                let mut client = proto::consensus_client::ConsensusClient::new(channel);
+                let response = client.append_entries(Request::new(wire)).await;
+                (peer, response)
+            });
+        }
+
+        while let Some((peer, response)) = pending.next().await {
+            let Ok(response) = response else { continue; };
             let response = response.into_inner();
             let confirmed = {
                 let mut raft = self.raft.lock()
@@ -647,8 +766,8 @@ impl ApiState {
                     conflict_index: response.conflict_index,
                     conflict_term: response.conflict_term,
                 };
-                let _ = raft.record_append_response(peer, &append);
-                raft.confirm_read_index(peer, context, response.term, response.success)
+                let _ = raft.record_append_response(&peer, &append);
+                raft.confirm_read_index(context, &peer, response.term, response.success)
                     .map_err(|error| Status::unavailable(format!("ReadIndex quorum: {error}")))?
             };
             if let Some(index) = confirmed {
@@ -660,7 +779,6 @@ impl ApiState {
         }
         Err(Status::unavailable("ReadIndex did not receive a same-term majority heartbeat acknowledgement"))
     }
-
 
     async fn persist(&self, mut command: StateCommand) -> Result<FencingToken, Status> {
         let mut payload;
