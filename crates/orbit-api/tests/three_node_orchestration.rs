@@ -278,8 +278,15 @@ async fn update_deployment(address: SocketAddr, host_port: u16) -> Result<u64, t
             disk_bytes: 1,
             fencing_term: 0,
             fencing_index: 0,
+            // Select the image's standard config explicitly to create a distinct
+            // workload generation without injecting a duplicate main-context
+            // worker_processes directive into nginx.conf.
             command: vec![
-                "nginx".to_owned(), "-g".to_owned(), "daemon off; worker_processes 2;".to_owned(),
+                "nginx".to_owned(),
+                "-g".to_owned(),
+                "daemon off;".to_owned(),
+                "-c".to_owned(),
+                "/etc/nginx/nginx.conf".to_owned(),
             ],
             service_name: "web".to_owned(),
             container_port: 80,
@@ -510,7 +517,25 @@ async fn three_node_cluster_runs_six_http_replicas_and_recovers_after_node_sigki
         &api_addresses,
         &previous_ids,
         Duration::from_secs(180),
-    ).await.expect("max-surge=1, max-unavailable=0 rollout must replace all six replicas");
+    ).await;
+    let Some(rolled_out) = rolled_out else {
+        eprintln!("ORBIT rolling update failed; captured process diagnostics follow");
+        for node in &mut nodes {
+            let api_log = std::fs::read_to_string(&node.api_log)
+                .unwrap_or_else(|error| format!("<unavailable: {error}>"));
+            let agent_log = std::fs::read_to_string(&node.agent_log)
+                .unwrap_or_else(|error| format!("<unavailable: {error}>"));
+            eprintln!("--- {} API log ---\\n{api_log}", node.id);
+            eprintln!("--- {} Agent log ---\\n{agent_log}", node.id);
+            eprintln!(
+                "--- {} process state: api={:?}, agent={:?} ---",
+                node.id,
+                node.api.try_wait().ok().flatten(),
+                node.agent.try_wait().ok().flatten()
+            );
+        }
+        panic!("max-surge=1, max-unavailable=0 rollout must replace all six replicas");
+    };
     assert_eq!(
         rolled_out.iter().filter(|replica| replica.phase == "running").count(),
         6
