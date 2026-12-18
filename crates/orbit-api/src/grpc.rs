@@ -887,6 +887,35 @@ impl ApiState {
         self.sync_service_network(&deployments, &observations, &live_nodes).await;
         if live_nodes.is_empty() { return; }
 
+        // A node removed from the live set has exceeded its heartbeat lease.
+        // Its Agent's lease monitor is the process fence; the control plane must
+        // also stop advertising its old observations as running, otherwise reads
+        // keep counting replicas on a dead node and recovery can never converge.
+        let live_node_ids = live_nodes.iter()
+            .map(|node| node.node_id.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        for event in observations.iter().filter(|event| {
+            !live_node_ids.contains(event.node_id.as_str())
+                && matches!(event.phase.as_str(), "starting" | "running" | "unhealthy" | "stopping")
+        }) {
+            let attempt = replica_attempt(&event.detail).saturating_add(1).max(1);
+            let mut failed = event.clone();
+            failed.phase = "failed".to_owned();
+            failed.detail = format!(
+                "retry:{now}:{attempt}:node {} heartbeat lease expired; old Agent is fenced",
+                event.node_id
+            );
+            if let Err(error) = self.persist(StateCommand::Observe(ObservedRecord::from(failed))).await {
+                eprintln!(
+                    "orbit-api: could not fence stale observation {} on node {}: {}",
+                    event.workload_id,
+                    event.node_id,
+                    error
+                );
+                return;
+            }
+        }
+
         let mut capacities = live_nodes.iter().map(|node| NodeCapacity {
             id: node.node_id.clone(),
             capacity: ResourceVector {
