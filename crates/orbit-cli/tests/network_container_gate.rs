@@ -207,9 +207,9 @@ fn two_alpine_containers_resolve_service_dns_and_receive_host_forwarded_tcp_udp(
         assert_eq!(&response[..length], b"host-container-udp");
     });
 
-    // A networked workload runs after the runtime drops all capabilities.
-    // It must still be able to bind a conventional service port within its
-    // isolated network namespace, without changing the host's port policy.
+    // A networked workload gets only the minimal CHOWN/SETGID/SETUID baseline.
+    // It must bind port 80 without CAP_NET_BIND_SERVICE, and that policy must
+    // remain confined to its isolated network namespace.
     let host_port_floor = fs::read_to_string("/proc/sys/net/ipv4/ip_unprivileged_port_start")
         .expect("read host unprivileged-port threshold");
     let low_port_ip = Ipv4Addr::new(10, 88, 0, 4);
