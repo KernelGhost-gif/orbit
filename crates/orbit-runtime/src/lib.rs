@@ -536,8 +536,29 @@ pub fn drop_all_capabilities() -> io::Result<()> {
     struct CapData { effective: u32, permitted: u32, inheritable: u32 }
     const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 
+    // Standard image startup needs these namespace-scoped capabilities to fix
+    // ownership and drop from root to the image's configured worker UID/GID.
+    // The user namespace contains their authority; host networking, mounts,
+    // devices, raw sockets and all other capabilities remain unavailable.
+    const CAP_CHOWN: libc::c_int = 0;
+    const CAP_SETGID: libc::c_int = 6;
+    const CAP_SETUID: libc::c_int = 7;
     const CAP_SETPCAP: libc::c_int = 8;
-    for capability in (0..=40).filter(|capability| *capability != CAP_SETPCAP) {
+    const RETAINED_CAPABILITIES: [libc::c_int; 3] = [CAP_CHOWN, CAP_SETGID, CAP_SETUID];
+    let mut capability_mask = 0_u32;
+    for capability in RETAINED_CAPABILITIES {
+        let present = unsafe { libc::prctl(libc::PR_CAPBSET_READ, capability, 0, 0, 0) };
+        if present != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("required container capability {capability} is absent from the bounding set"),
+            ));
+        }
+        capability_mask |= 1_u32 << capability;
+    }
+    for capability in (0..=40).filter(|capability| {
+        *capability != CAP_SETPCAP && !RETAINED_CAPABILITIES.contains(capability)
+    }) {
         // PR_CAPBSET_READ distinguishes capabilities already absent from the bounding set.
         // SAFETY: PR_CAPBSET_READ receives only a scalar capability index.
         let present = unsafe { libc::prctl(libc::PR_CAPBSET_READ, capability, 0, 0, 0) };
@@ -568,7 +589,10 @@ pub fn drop_all_capabilities() -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     let header = CapHeader { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
-    let data = [CapData { effective: 0, permitted: 0, inheritable: 0 }; 2];
+    let data = [
+        CapData { effective: capability_mask, permitted: capability_mask, inheritable: 0 },
+        CapData { effective: 0, permitted: 0, inheritable: 0 },
+    ];
     // SAFETY: header and data follow the Linux capset v3 ABI and are valid for syscall duration.
     if unsafe { libc::syscall(libc::SYS_capset, &header, data.as_ptr()) } == -1 {
         return Err(io::Error::last_os_error());
