@@ -441,6 +441,7 @@ impl ApiState {
                 let result = match self.raft.lock() {
                     Ok(mut raft) => raft.record_pre_vote_response(
                         &peer,
+                        request.prospective_term,
                         &orbit_consensus::PreVoteResponse {
                             term: response.term,
                             vote_granted: response.vote_granted,
@@ -770,7 +771,7 @@ impl ApiState {
                     conflict_term: response.conflict_term,
                 };
                 let _ = raft.record_append_response(&peer, &append);
-                raft.confirm_read_index(context, &peer, response.term, response.success)
+                raft.confirm_read_index(&peer, context, response.term, response.success)
                     .map_err(|error| Status::unavailable(format!("ReadIndex quorum: {error}")))?
             };
             if let Some(index) = confirmed {
