@@ -24,6 +24,8 @@ struct NodeProcess {
     id: String,
     api: Child,
     agent: Child,
+    api_log: PathBuf,
+    agent_log: PathBuf,
 }
 
 fn free_address() -> SocketAddr {
@@ -202,14 +204,15 @@ async fn wait_for_healthy_distribution(
                     last_snapshot = format!(
                         "leader={leader}; replicas=[{}]",
                         replicas.iter().map(|replica| format!(
-                            "r{}:{}:{}@{}:{} fence={}:{}",
+                            "r{}:{}:{}@{}:{} fence={}:{} detail={}",
                             replica.replica_index,
                             replica.workload_id,
                             replica.phase,
                             replica.node_id,
                             replica.address,
                             replica.fencing_term,
-                            replica.fencing_index
+                            replica.fencing_index,
+                            replica.detail
                         )).collect::<Vec<_>>().join(", ")
                     );
                     if healthy_distribution(&replicas, expected_nodes) {
@@ -374,6 +377,8 @@ async fn three_node_cluster_runs_six_http_replicas_and_recovers_after_node_sigki
     for id in ids {
         let node_dir = root.join(id);
         std::fs::create_dir_all(&node_dir).expect("create node directory");
+        let api_log = node_dir.join("api.log");
+        let agent_log = node_dir.join("agent.log");
         let api = Command::new(api_binary)
             .env("ORBIT_NODE_ID", id)
             .env("ORBIT_RAFT_DIR", node_dir.join("raft"))
@@ -383,8 +388,8 @@ async fn three_node_cluster_runs_six_http_replicas_and_recovers_after_node_sigki
             .env("ORBIT_RAFT_PEERS", peer_list(id, &api_addresses))
             .env("ORBIT_HOME", std::env::var("ORBIT_HOME").unwrap_or_else(|_| root.join("orbit-home").display().to_string()))
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::from(std::fs::File::create(&api_log).expect("create API log")))
+            .stderr(Stdio::from(std::fs::File::options().append(true).open(&api_log).expect("append API log")))
             .kill_on_drop(true)
             .spawn()
             .expect("spawn control-plane process");
@@ -398,8 +403,8 @@ async fn three_node_cluster_runs_six_http_replicas_and_recovers_after_node_sigki
             .env("ORBIT_CLI_BIN", &cli_binary)
             .env("ORBIT_HOME", std::env::var("ORBIT_HOME").unwrap_or_else(|_| root.join("orbit-home").display().to_string()))
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::from(std::fs::File::create(&agent_log).expect("create Agent log")))
+            .stderr(Stdio::from(std::fs::File::options().append(true).open(&agent_log).expect("append Agent log")))
             .kill_on_drop(true)
             .spawn()
             .expect("spawn node Agent process");
@@ -408,6 +413,8 @@ async fn three_node_cluster_runs_six_http_replicas_and_recovers_after_node_sigki
             id: id.to_owned(),
             api,
             agent,
+            api_log,
+            agent_log,
         });
     }
 
@@ -425,11 +432,27 @@ async fn three_node_cluster_runs_six_http_replicas_and_recovers_after_node_sigki
         .await
         .expect("six-replica deployment must commit through Raft");
 
-    let (healthy_leader, initial_replicas) = wait_for_healthy_distribution(
+    let initial = wait_for_healthy_distribution(
         &api_addresses,
         3,
         Duration::from_secs(180),
-    ).await.expect("all six HTTP-ready replicas must be spread across three nodes");
+    ).await;
+    let Some((healthy_leader, initial_replicas)) = initial else {
+        eprintln!("ORBIT orchestration startup failed; captured process diagnostics follow");
+        for node in &nodes {
+            let api_log = std::fs::read_to_string(&node.api_log).unwrap_or_else(|error| format!("<unavailable: {error}>"));
+            let agent_log = std::fs::read_to_string(&node.agent_log).unwrap_or_else(|error| format!("<unavailable: {error}>"));
+            eprintln!("--- {} API log ---\n{api_log}", node.id);
+            eprintln!("--- {} Agent log ---\n{agent_log}", node.id);
+            eprintln!(
+                "--- {} process state: api={:?}, agent={:?} ---",
+                node.id,
+                node.api.try_wait().ok().flatten(),
+                node.agent.try_wait().ok().flatten()
+            );
+        }
+        panic!("all six HTTP-ready replicas must be spread across three nodes");
+    };
     assert_eq!(initial_replicas.len(), 6);
     assert_eq!(
         initial_replicas.iter().filter(|replica| replica.phase == "running").count(),
