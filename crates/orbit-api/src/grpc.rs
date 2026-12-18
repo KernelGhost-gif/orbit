@@ -2316,8 +2316,13 @@ impl proto::agent_server::Agent for AgentRpc {
         }
         let current_lease = lease_fence
             .ok_or_else(|| Status::failed_precondition("agent has no active control-plane lease"))?;
-        if token < current_lease {
-            return Err(Status::failed_precondition("command carries a stale control-plane fencing epoch"));
+        // The lease fences controller terms, not every same-term log index.
+        // A heartbeat can commit after a valid workload command but reach this
+        // Agent first. Same-term command ordering is enforced by the per-workload
+        // durable fence below; rejecting a lower index here would drop a command
+        // that was already committed by the current leader.
+        if token.term < current_lease.term {
+            return Err(Status::failed_precondition("command carries a stale control-plane term"));
         }
 
         if token.term > current_lease.term {
@@ -2339,7 +2344,7 @@ impl proto::agent_server::Agent for AgentRpc {
             lease.fencing = Some(token);
             lease.expires_at = expiry;
             lease.fenced = false;
-        } else if token > current_lease {
+        } else if token.index > current_lease.index {
             self.lease.lock().await.fencing = Some(token);
         }
 
@@ -2628,11 +2633,15 @@ mod agent_lease_tests {
     async fn higher_workload_fence_reaps_old_process_before_accepting_command() {
         let database = temporary_state("workload-fence");
         let agent = AgentRpc::open(&database).expect("open agent");
+        // The latest heartbeat can have a higher log index than a command
+        // already committed by the same Raft term. The lease protects the term;
+        // the per-workload fence protects command order.
+        let lease = FencingToken { term: 3, index: 30 };
         let initial = FencingToken { term: 3, index: 20 };
         agent.apply_lease_renewal(proto::AgentLeaseRenewal {
             node_id: agent.node_id.clone(),
-            fencing_term: initial.term,
-            fencing_index: initial.index,
+            fencing_term: lease.term,
+            fencing_index: lease.index,
             lease_duration_ms: 15_000,
         }).await.expect("initial lease");
         agent.store.lock().expect("agent store lock")
