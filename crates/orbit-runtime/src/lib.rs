@@ -291,7 +291,7 @@ fn child_mount_setup(config: &ChildConfig) -> io::Result<()> {
         // not alter the host network namespace or grant CAP_NET_BIND_SERVICE.
         fs::write(
             merged.join("proc/sys/net/ipv4/ip_unprivileged_port_start"),
-            b"0\\n",
+            b"0\n",
         )?;
     }
 
