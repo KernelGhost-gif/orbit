@@ -209,7 +209,9 @@ fn two_alpine_containers_resolve_service_dns_and_receive_host_forwarded_tcp_udp(
 
     // A networked workload runs after the runtime drops all capabilities.
     // It must still be able to bind a conventional service port within its
-    // isolated network namespace, without CAP_NET_BIND_SERVICE on the host.
+    // isolated network namespace, without changing the host's port policy.
+    let host_port_floor = fs::read_to_string("/proc/sys/net/ipv4/ip_unprivileged_port_start")
+        .expect("read host unprivileged-port threshold");
     let low_port_ip = Ipv4Addr::new(10, 88, 0, 4);
     let mut low_port_server = Command::new(executable)
         .args([
@@ -265,6 +267,12 @@ fn two_alpine_containers_resolve_service_dns_and_receive_host_forwarded_tcp_udp(
     assert!(
         low_port_server.wait().expect("wait low-port container").success(),
         "low-port container must exit cleanly after serving HTTP"
+    );
+    assert_eq!(
+        fs::read_to_string("/proc/sys/net/ipv4/ip_unprivileged_port_start")
+            .expect("re-read host unprivileged-port threshold"),
+        host_port_floor,
+        "container port policy must not modify the host network namespace"
     );
 
     // Terminate the server workload and let the runtime remove its veth and cgroup.
