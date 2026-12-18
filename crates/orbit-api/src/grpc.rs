@@ -2208,6 +2208,9 @@ where
         let mut lines = BufReader::new(reader).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             let timestamp = unix_time_ms();
+            if stream_name == "stderr" {
+                eprintln!("orbit-agent: workload {workload_id}: {line}");
+            }
             let line = format!("[{stream_name}] {line}").into_bytes();
             let _ = logs.send(proto::LogEntry {
                 term: 0,
