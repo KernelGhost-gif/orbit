@@ -203,7 +203,7 @@ fn run_low_port_http_server() -> Result<(), Box<dyn std::error::Error>> {
     let (mut stream, _) = listener.accept()?;
     let mut request = [0_u8; 2048];
     let _ = stream.read(&mut request)?;
-    let body = b"ORBIT-LOW-PORT-OK\\n";
+    let body = b"ORBIT-LOW-PORT-OK\n";
     let header = format!(
         "HTTP/1.1 200 OK\\r\\nContent-Type: text/plain\\r\\nContent-Length: {}\\r\\nConnection: close\\r\\n\\r\\n",
         body.len()
