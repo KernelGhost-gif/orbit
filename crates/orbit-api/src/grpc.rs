@@ -1095,9 +1095,13 @@ impl ApiState {
                         && event.detail.strip_prefix("starting:")
                             .and_then(|value| value.split(':').next())
                             .and_then(|value| value.parse::<u64>().ok())
-                            .is_some_and(|stamp| now.saturating_sub(stamp) < 300_000)
+                            .is_some_and(|stamp| now.saturating_sub(stamp) < 45_000)
                 }) {
-                    // One replacement at a time bounds the surge to one replica.
+                    // Dispatch and readiness are bounded to roughly 28 seconds.
+                    // After 45 seconds, a starting observation is stale (for
+                    // example, its old leader lost the term before committing the
+                    // completion event). Allow the new leader to fence/stop that
+                    // attempt and retry it rather than freezing for five minutes.
                     return;
                 }
                 if current_events.iter().any(|event| {
@@ -1300,12 +1304,21 @@ impl ApiState {
                     container_port: deployment.container_port,
                     host_port: initial_host_port,
                 };
-                let (mut agent, result) = match connect_agent(&node.address).await {
-                    Ok(mut client) => {
-                        let result = client.execute(Request::new(command)).await;
+                let (mut agent, result) = match tokio::time::timeout(
+                    Duration::from_secs(3),
+                    connect_agent(&node.address),
+                ).await {
+                    Ok(Ok(mut client)) => {
+                        let result = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            client.execute(Request::new(command)),
+                        ).await
+                            .map_err(|_| Status::deadline_exceeded("node Agent execute RPC exceeded 10 seconds"))
+                            .and_then(|result| result);
                         (Some(client), result)
                     }
-                    Err(error) => (None, Err(error)),
+                    Ok(Err(error)) => (None, Err(error)),
+                    Err(_) => (None, Err(Status::deadline_exceeded("connection to node Agent exceeded 3 seconds"))),
                 };
                 let mut completed = starting;
                 completed.fencing_term = token.term;
@@ -1356,7 +1369,15 @@ impl ApiState {
                     }
                 }
                 let healthy = completed.phase == "running";
-                let _ = self.persist(StateCommand::Observe(ObservedRecord::from(completed))).await;
+                if let Err(error) = self.persist(StateCommand::Observe(ObservedRecord::from(completed))).await {
+                    eprintln!(
+                        "orbit-api: could not commit readiness result for deployment {} replica {}: {}",
+                        deployment.id,
+                        replica_index,
+                        error
+                    );
+                    return;
+                }
                 if !healthy || older_active {
                     // Break after one surge replacement; the next reconcile will
                     // health-check it and retire its previous generation.
