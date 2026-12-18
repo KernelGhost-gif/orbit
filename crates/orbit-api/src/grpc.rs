@@ -514,9 +514,10 @@ impl ApiState {
             Snapshot { index: u64, accepted: bool },
         }
 
-        let (term, required_remote_acks) = match self.raft.lock() {
+        let (term, required_log_index, required_remote_acks) = match self.raft.lock() {
             Ok(raft) if raft.role() == RaftRole::Leader => (
                 raft.current_term(),
+                raft.last_log_index(),
                 raft.quorum_size().saturating_sub(1),
             ),
             _ => return,
@@ -613,7 +614,9 @@ impl ApiState {
             let Some(result) = result else { continue; };
             let current_term_ack = match result {
                 PeerReplicationResult::Append(response) => {
-                    let acknowledged = response.success && response.term == term;
+                    let acknowledged = response.success
+                        && response.term == term
+                        && response.match_index >= required_log_index;
                     let mut raft = match self.raft.lock() {
                         Ok(raft) => raft,
                         Err(_) => return,
@@ -635,7 +638,7 @@ impl ApiState {
                     if raft.role() != RaftRole::Leader || raft.current_term() != term {
                         return;
                     }
-                    accepted
+                    accepted && index >= required_log_index
                 }
             };
             if current_term_ack {
