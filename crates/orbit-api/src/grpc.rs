@@ -369,21 +369,29 @@ impl ApiState {
     }
 
     pub fn start_driver(&self) {
-        let state = self.clone();
+        // Raft heartbeats and elections must not wait behind workload reconciliation.
+        // Reconciliation performs network I/O, container dispatch and HTTP readiness
+        // probes; any of those can take seconds, while Raft election deadlines are
+        // intentionally sub-second.
+        let consensus_state = self.clone();
         tokio::spawn(async move {
-            let mut consensus_timer = tokio::time::interval(Duration::from_millis(40));
-            let mut reconcile_timer = tokio::time::interval(Duration::from_millis(500));
+            let mut timer = tokio::time::interval(Duration::from_millis(40));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                tokio::select! {
-                    _ = consensus_timer.tick() => {
-                        if !state.peers.is_empty() {
-                            state.drive_consensus_once().await;
-                        }
-                    }
-                    _ = reconcile_timer.tick() => {
-                        state.reconcile_once().await;
-                    }
+                timer.tick().await;
+                if !consensus_state.peers.is_empty() {
+                    consensus_state.drive_consensus_once().await;
                 }
+            }
+        });
+
+        let reconcile_state = self.clone();
+        tokio::spawn(async move {
+            let mut timer = tokio::time::interval(Duration::from_millis(500));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                timer.tick().await;
+                reconcile_state.reconcile_once().await;
             }
         });
     }
