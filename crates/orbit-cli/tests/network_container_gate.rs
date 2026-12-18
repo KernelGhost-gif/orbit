@@ -207,6 +207,66 @@ fn two_alpine_containers_resolve_service_dns_and_receive_host_forwarded_tcp_udp(
         assert_eq!(&response[..length], b"host-container-udp");
     });
 
+    // A networked workload runs after the runtime drops all capabilities.
+    // It must still be able to bind a conventional service port within its
+    // isolated network namespace, without CAP_NET_BIND_SERVICE on the host.
+    let low_port_ip = Ipv4Addr::new(10, 88, 0, 4);
+    let mut low_port_server = Command::new(executable)
+        .args([
+            "run",
+            "--cpu", "1",
+            "--memory", "128M",
+            "--pids", "64",
+            "--network-ip", "10.88.0.4",
+            "alpine:latest",
+            "--",
+            "/tmp/orbit-net-helper",
+            "app-server-low-port",
+            "10.88.0.4",
+            "10.88.0.1",
+        ])
+        .env("ORBIT_HOME", &home)
+        .env("ORBIT_CGROUP_ROOT", "/sys/fs/cgroup")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn low-port service container");
+    let low_port_address = SocketAddr::from((low_port_ip, 80));
+    let mut low_port_connection = None;
+    for _ in 0..100 {
+        if let Some(status) = low_port_server.try_wait().expect("check low-port server") {
+            let mut stderr = String::new();
+            if let Some(mut pipe) = low_port_server.stderr.take() {
+                let _ = pipe.read_to_string(&mut stderr);
+            }
+            panic!("container failed to bind TCP port 80: {status}; stderr: {stderr}");
+        }
+        match TcpStream::connect_timeout(&low_port_address, Duration::from_millis(100)) {
+            Ok(stream) => {
+                low_port_connection = Some(stream);
+                break;
+            }
+            Err(_) => thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    let mut low_port_connection = low_port_connection
+        .expect("capability-dropped networked container must accept TCP port 80");
+    low_port_connection.write_all(b"GET / HTTP/1.0\\r\\nHost: orbit.internal\\r\\n\\r\\n")
+        .expect("send low-port HTTP request");
+    let mut low_port_response = Vec::new();
+    low_port_connection.read_to_end(&mut low_port_response)
+        .expect("read low-port HTTP response");
+    assert!(
+        String::from_utf8_lossy(&low_port_response).contains("ORBIT-LOW-PORT-OK"),
+        "port-80 service returned an unexpected response: {}",
+        String::from_utf8_lossy(&low_port_response)
+    );
+    assert!(
+        low_port_server.wait().expect("wait low-port container").success(),
+        "low-port container must exit cleanly after serving HTTP"
+    );
+
     // Terminate the server workload and let the runtime remove its veth and cgroup.
     server.kill().expect("terminate server container");
     let status = server.wait().expect("wait server container");
