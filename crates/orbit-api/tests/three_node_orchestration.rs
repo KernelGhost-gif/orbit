@@ -566,14 +566,17 @@ async fn three_node_cluster_runs_six_http_replicas_and_recovers_after_node_sigki
         Duration::from_secs(180),
     ).await.expect("all six HTTP probes must recover on the two surviving nodes");
     assert_eq!(recovered_leader, replacement_leader);
-    assert_eq!(recovered.len(), 6);
+    let recovered_running = recovered.iter()
+        .filter(|replica| replica.phase == "running")
+        .collect::<Vec<_>>();
     assert_eq!(
-        recovered.iter().filter(|replica| replica.phase == "running").count(),
-        6
+        recovered_running.len(),
+        6,
+        "all six replicas must be running after leader loss; stopped rollout generations remain visible in replica history"
     );
     assert!(
-        recovered.iter().all(|replica| replica.node_id != failed_node),
-        "no replica may remain assigned to the killed node"
+        recovered_running.iter().all(|replica| replica.node_id != failed_node),
+        "no running replica may remain assigned to the killed node"
     );
     assert!(http_ok(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, host_port))).await, "host-forwarded service must recover after node SIGKILL");
     let recovered_dns = query_service_dns("web.orbit.internal").await
