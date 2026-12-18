@@ -1195,7 +1195,7 @@ impl ApiState {
                     capacity.used = capacity.used.saturating_add(request.resources);
                 }
                 let Some(ip) = allocate_replica_ip(&mut used_ips) else { return; };
-                let initial_host_port = if older_active { 0 } else { deployment.host_port };
+                let initial_host_port = if older_active || replica_index != 0 { 0 } else { deployment.host_port };
                 let attempt = current_events.iter()
                     .map(|event| replica_attempt(&event.detail))
                     .max()
