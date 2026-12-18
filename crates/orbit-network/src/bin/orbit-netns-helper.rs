@@ -275,6 +275,7 @@ fn run_low_port_http_server() -> Result<(), Box<dyn std::error::Error>> {
     if u64::from_str_radix(worker_bounding, 16)? != EXPECTED_CAPABILITY_MASK {
         return Err("non-root worker bounding set differs from the minimal baseline".into());
     }
+    std::fs::remove_file(ownership_probe)?;
     // Port 80 is available to this non-root worker only because the setting is
     // isolated to this container's network namespace; CAP_NET_BIND_SERVICE is absent.
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 80))?;
