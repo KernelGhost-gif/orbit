@@ -244,7 +244,8 @@ async fn create_deployment(address: SocketAddr, host_port: u16) -> Result<u64, t
             id: "web".to_owned(),
             image: "nginx:alpine".to_owned(),
             replicas: 6,
-            cpu_millis: 1000,
+            // Reserve scheduler capacity for max-surge=1 even on 1-vCPU CI nodes.
+            cpu_millis: 250,
             memory_bytes: 256 * 1024 * 1024,
             disk_bytes: 1,
             fencing_term: 0,
@@ -273,7 +274,8 @@ async fn update_deployment(address: SocketAddr, host_port: u16) -> Result<u64, t
             id: "web".to_owned(),
             image: "nginx:alpine".to_owned(),
             replicas: 6,
-            cpu_millis: 1000,
+            // Reserve scheduler capacity for max-surge=1 even on 1-vCPU CI nodes.
+            cpu_millis: 250,
             memory_bytes: 256 * 1024 * 1024,
             disk_bytes: 1,
             fencing_term: 0,
