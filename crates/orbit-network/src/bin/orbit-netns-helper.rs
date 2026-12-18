@@ -253,6 +253,22 @@ fn run_low_port_http_server() -> Result<(), Box<dyn std::error::Error>> {
     if unsafe { libc::geteuid() } != WORKER_ID || unsafe { libc::getegid() } != WORKER_ID {
         return Err("container did not adopt worker identity 101:101".into());
     }
+    // Linux clears effective capabilities when this root process switches to
+    // a non-root worker. The bounding set remains the explicit three-capability
+    // baseline, but the worker itself must run with no effective capabilities.
+    let worker_status = std::fs::read_to_string("/proc/self/status")?;
+    let worker_effective = worker_status.lines()
+        .find_map(|line| line.strip_prefix("CapEff:\\t"))
+        .ok_or("worker effective capability set is missing")?;
+    if u64::from_str_radix(worker_effective, 16)? != 0 {
+        return Err("non-root worker unexpectedly retained effective capabilities".into());
+    }
+    let worker_bounding = worker_status.lines()
+        .find_map(|line| line.strip_prefix("CapBnd:\\t"))
+        .ok_or("worker capability bounding set is missing")?;
+    if u64::from_str_radix(worker_bounding, 16)? != EXPECTED_CAPABILITY_MASK {
+        return Err("non-root worker bounding set differs from the minimal baseline".into());
+    }
     // Port 80 is available to this non-root worker only because the setting is
     // isolated to this container's network namespace; CAP_NET_BIND_SERVICE is absent.
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 80))?;
