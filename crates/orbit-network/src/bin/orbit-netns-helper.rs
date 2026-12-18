@@ -264,13 +264,13 @@ fn run_low_port_http_server() -> Result<(), Box<dyn std::error::Error>> {
     // baseline, but the worker itself must run with no effective capabilities.
     let worker_status = std::fs::read_to_string("/proc/self/status")?;
     let worker_effective = worker_status.lines()
-        .find_map(|line| line.strip_prefix("CapEff:\\t"))
+        .find_map(|line| line.strip_prefix("CapEff:\t"))
         .ok_or("worker effective capability set is missing")?;
     if u64::from_str_radix(worker_effective, 16)? != 0 {
         return Err("non-root worker unexpectedly retained effective capabilities".into());
     }
     let worker_bounding = worker_status.lines()
-        .find_map(|line| line.strip_prefix("CapBnd:\\t"))
+        .find_map(|line| line.strip_prefix("CapBnd:\t"))
         .ok_or("worker capability bounding set is missing")?;
     if u64::from_str_radix(worker_bounding, 16)? != EXPECTED_CAPABILITY_MASK {
         return Err("non-root worker bounding set differs from the minimal baseline".into());
