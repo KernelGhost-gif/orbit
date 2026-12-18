@@ -295,33 +295,65 @@ async fn update_deployment(address: SocketAddr, host_port: u16) -> Result<u64, t
 }
 
 async fn wait_for_rolling_update(
-    address: SocketAddr,
+    addresses: &BTreeMap<String, SocketAddr>,
     previous: &BTreeSet<String>,
     timeout: Duration,
 ) -> Option<Vec<ReplicaStatus>> {
     let deadline = Instant::now() + timeout;
     let mut maximum_running = 0_usize;
     let mut minimum_running = usize::MAX;
+    let mut last_observation = String::from("no current leader or ListReplicas response");
+    let mut last_report = Instant::now();
     while Instant::now() < deadline {
-        let replicas = list_replicas(address).await.ok()?;
-        let running = replicas.iter().filter(|replica| replica.phase == "running").collect::<Vec<_>>();
-        maximum_running = maximum_running.max(running.len());
-        minimum_running = minimum_running.min(running.len());
-        if running.iter().any(|replica| previous.contains(&replica.workload_id)) {
-            assert!(running.len() >= 6, "max_unavailable=0 must keep all six replicas healthy");
+        // ListReplicas performs a linearizable ReadIndex and correctly rejects a
+        // follower. Resolve the leader on every poll so a legitimate Raft
+        // leadership change during rollout does not terminate verification early.
+        let replicas = match wait_for_leader(addresses, Duration::from_secs(2)).await {
+            Some(leader) => match list_replicas(addresses[&leader]).await {
+                Ok(replicas) => {
+                    last_observation = format!("leader={leader}");
+                    Some(replicas)
+                }
+                Err(error) => {
+                    last_observation = format!("leader={leader} ListReplicas error: {error}");
+                    None
+                }
+            },
+            None => {
+                last_observation = "no current Raft leader".to_owned();
+                None
+            }
+        };
+        if let Some(replicas) = replicas {
+            let running = replicas.iter().filter(|replica| replica.phase == "running").collect::<Vec<_>>();
+            maximum_running = maximum_running.max(running.len());
+            minimum_running = minimum_running.min(running.len());
+            if running.iter().any(|replica| previous.contains(&replica.workload_id)) {
+                assert!(running.len() >= 6, "max_unavailable=0 must keep all six replicas healthy");
+            }
+            assert!(running.len() <= 7, "max_surge=1 must never exceed seven active healthy generations");
+            let replacement_ids = running.iter()
+                .filter(|replica| !previous.contains(&replica.workload_id))
+                .map(|replica| replica.replica_index)
+                .collect::<BTreeSet<_>>();
+            if running.len() == 6 && replacement_ids.len() == 6 {
+                assert!(maximum_running <= 7);
+                assert!(minimum_running >= 6);
+                return Some(replicas);
+            }
+            last_observation = format!(
+                "{last_observation}; running={}/6 replacement_indexes={:?}",
+                running.len(),
+                replacement_ids
+            );
         }
-        assert!(running.len() <= 7, "max_surge=1 must never exceed seven active healthy generations");
-        let replacement_ids = running.iter()
-            .filter(|replica| !previous.contains(&replica.workload_id))
-            .map(|replica| replica.replica_index)
-            .collect::<BTreeSet<_>>();
-        if running.len() == 6 && replacement_ids.len() == 6 {
-            assert!(maximum_running <= 7);
-            assert!(minimum_running >= 6);
-            return Some(replicas);
+        if last_report.elapsed() >= Duration::from_secs(10) {
+            eprintln!("rolling update waiting: {last_observation}");
+            last_report = Instant::now();
         }
         sleep(Duration::from_millis(250)).await;
     }
+    eprintln!("rolling update deadline expired: {last_observation}");
     None
 }
 
@@ -475,7 +507,7 @@ async fn three_node_cluster_runs_six_http_replicas_and_recovers_after_node_sigki
         .await
         .expect("rolling deployment update must commit");
     let rolled_out = wait_for_rolling_update(
-        api_addresses[&healthy_leader],
+        &api_addresses,
         &previous_ids,
         Duration::from_secs(180),
     ).await.expect("max-surge=1, max-unavailable=0 rollout must replace all six replicas");
