@@ -1248,34 +1248,51 @@ impl ApiState {
                     container_port: deployment.container_port,
                     host_port: initial_host_port,
                 };
-                let result = match connect_agent(&node.address).await {
-                    Ok(mut client) => client.execute(Request::new(command)).await,
-                    Err(error) => Err(error),
+                let mut agent = match connect_agent(&node.address).await {
+                    Ok(client) => Some(client),
+                    Err(_) => None,
+                };
+                let result = match agent.as_mut() {
+                    Some(client) => client.execute(Request::new(command)).await,
+                    None => Err(Status::unavailable(format!("connect to node agent {}", node.address))),
                 };
                 let mut completed = starting;
                 completed.fencing_term = token.term;
                 completed.fencing_index = token.index;
                 match result {
                     Ok(response) if response.get_ref().success => {
+                        // A single wall-clock deadline bounds the complete readiness
+                        // phase; per-RPC deadlines alone would multiply across retries.
+                        let readiness_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
                         let mut healthy = false;
-                        for _ in 0..60 {
-                            if let Ok(mut client) = connect_agent(&node.address).await
-                                && let Ok(inspection) = client.inspect_workload(Request::new(proto::InspectWorkloadRequest {
-                                    workload_id: workload_id.clone(),
-                                })).await
-                                && inspection.into_inner().state == "running"
-                                && probe_http(SocketAddr::from((ip, deployment.container_port as u16))).await
-                            {
-                                healthy = true;
-                                break;
+                        if let Some(client) = agent.as_mut() {
+                            while tokio::time::Instant::now() < readiness_deadline {
+                                let inspection = tokio::time::timeout_at(
+                                    readiness_deadline,
+                                    client.inspect_workload(Request::new(proto::InspectWorkloadRequest {
+                                        workload_id: workload_id.clone(),
+                                    })),
+                                ).await;
+                                if let Ok(Ok(inspection)) = inspection
+                                    && inspection.into_inner().state == "running"
+                                    && tokio::time::timeout_at(
+                                        readiness_deadline,
+                                        probe_http(SocketAddr::from((ip, deployment.container_port as u16))),
+                                    ).await.is_ok_and(|healthy| healthy)
+                                {
+                                    healthy = true;
+                                    break;
+                                }
+                                if tokio::time::Instant::now() < readiness_deadline {
+                                    tokio::time::sleep(Duration::from_millis(250)).await;
+                                }
                             }
-                            tokio::time::sleep(Duration::from_millis(250)).await;
                         }
                         completed.phase = if healthy { "running" } else { "unhealthy" }.to_owned();
                         completed.detail = if healthy {
                             fingerprint.clone()
                         } else {
-                            format!("retry:{now}:{attempt}:HTTP health probe did not become healthy")
+                            format!("retry:{now}:{attempt}:HTTP health probe did not become healthy within 15 seconds")
                         };
                     }
                     Ok(response) => {
