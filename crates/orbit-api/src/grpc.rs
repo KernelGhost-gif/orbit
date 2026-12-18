@@ -1248,13 +1248,12 @@ impl ApiState {
                     container_port: deployment.container_port,
                     host_port: initial_host_port,
                 };
-                let mut agent = match connect_agent(&node.address).await {
-                    Ok(client) => Some(client),
-                    Err(_) => None,
-                };
-                let result = match agent.as_mut() {
-                    Some(client) => client.execute(Request::new(command)).await,
-                    None => Err(Status::unavailable(format!("connect to node agent {}", node.address))),
+                let (mut agent, result) = match connect_agent(&node.address).await {
+                    Ok(mut client) => {
+                        let result = client.execute(Request::new(command)).await;
+                        (Some(client), result)
+                    }
+                    Err(error) => (None, Err(error)),
                 };
                 let mut completed = starting;
                 completed.fencing_term = token.term;
