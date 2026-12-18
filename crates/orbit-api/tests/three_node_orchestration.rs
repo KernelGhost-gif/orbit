@@ -439,7 +439,7 @@ async fn three_node_cluster_runs_six_http_replicas_and_recovers_after_node_sigki
     ).await;
     let Some((healthy_leader, initial_replicas)) = initial else {
         eprintln!("ORBIT orchestration startup failed; captured process diagnostics follow");
-        for node in &nodes {
+        for node in &mut nodes {
             let api_log = std::fs::read_to_string(&node.api_log).unwrap_or_else(|error| format!("<unavailable: {error}>"));
             let agent_log = std::fs::read_to_string(&node.agent_log).unwrap_or_else(|error| format!("<unavailable: {error}>"));
             eprintln!("--- {} API log ---\n{api_log}", node.id);
