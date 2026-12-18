@@ -525,8 +525,8 @@ async fn three_node_cluster_runs_six_http_replicas_and_recovers_after_node_sigki
                 .unwrap_or_else(|error| format!("<unavailable: {error}>"));
             let agent_log = std::fs::read_to_string(&node.agent_log)
                 .unwrap_or_else(|error| format!("<unavailable: {error}>"));
-            eprintln!("--- {} API log ---\\n{api_log}", node.id);
-            eprintln!("--- {} Agent log ---\\n{agent_log}", node.id);
+            eprintln!("--- {} API log ---\n{api_log}", node.id);
+            eprintln!("--- {} Agent log ---\n{agent_log}", node.id);
             eprintln!(
                 "--- {} process state: api={:?}, agent={:?} ---",
                 node.id,
