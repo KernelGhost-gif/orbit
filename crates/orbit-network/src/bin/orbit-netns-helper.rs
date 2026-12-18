@@ -1,5 +1,7 @@
 #![deny(warnings)]
 use std::io::{self, BufRead, Read, Write};
+use std::ffi::CString;
+use std::os::unix::fs::MetadataExt;
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::str::FromStr;
 use std::thread;
@@ -219,6 +221,40 @@ fn run_low_port_http_server() -> Result<(), Box<dyn std::error::Error>> {
             "container capability bounding set {bounding:#x} differs from the minimal baseline {EXPECTED_CAPABILITY_MASK:#x}"
         ).into());
     }
+    // Reproduce the ownership and identity setup used by nginx:alpine.
+    // All IDs must be mapped into this container's user namespace.
+    const WORKER_ID: libc::uid_t = 101;
+    let ownership_probe = "/tmp/orbit-userns-owner-probe";
+    std::fs::write(ownership_probe, b"probe")?;
+    let ownership_probe_c = CString::new(ownership_probe)?;
+    // SAFETY: ownership_probe_c is a valid, NUL-terminated path that remains alive
+    // for the duration of chown; the requested IDs are the mapped container IDs.
+    if unsafe { libc::chown(ownership_probe_c.as_ptr(), WORKER_ID, WORKER_ID) } != 0 {
+        return Err(format!("chown to mapped worker UID/GID 101 failed: {}", io::Error::last_os_error()).into());
+    }
+    let metadata = std::fs::metadata(ownership_probe)?;
+    if metadata.uid() != WORKER_ID || metadata.gid() != WORKER_ID {
+        return Err(format!(
+            "ownership mapping mismatch: file is {}:{}, expected 101:101",
+            metadata.uid(), metadata.gid()
+        ).into());
+    }
+    // SAFETY: setgid/setuid change only this helper process's credentials within
+    // its dedicated user namespace; the minimal workload capability set includes
+    // the corresponding namespace-scoped capabilities.
+    if unsafe { libc::setgid(WORKER_ID) } != 0 {
+        return Err(format!("setgid(101) failed: {}", io::Error::last_os_error()).into());
+    }
+    // SAFETY: setuid changes only this helper process's credentials in the user namespace.
+    if unsafe { libc::setuid(WORKER_ID) } != 0 {
+        return Err(format!("setuid(101) failed: {}", io::Error::last_os_error()).into());
+    }
+    // SAFETY: geteuid/getegid are scalar queries with no pointer arguments.
+    if unsafe { libc::geteuid() } != WORKER_ID || unsafe { libc::getegid() } != WORKER_ID {
+        return Err("container did not adopt worker identity 101:101".into());
+    }
+    // Port 80 is available to this non-root worker only because the setting is
+    // isolated to this container's network namespace; CAP_NET_BIND_SERVICE is absent.
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 80))?;
     let (mut stream, _) = listener.accept()?;
     let mut request = [0_u8; 2048];
