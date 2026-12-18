@@ -1209,6 +1209,58 @@ impl ApiState {
                     .max()
                     .unwrap_or(0)
                     .saturating_add(1);
+
+                // A failed or unhealthy attempt may still own a process or the
+                // singleton host-port forwarder on a previous node. Stop that
+                // placement before moving the retry to another Agent.
+                for old in current_events.iter().filter(|event| {
+                    event.node_id.as_str() != node.node_id.as_str()
+                        && matches!(event.phase.as_str(), "starting" | "running" | "unhealthy" | "failed" | "stopping")
+                }) {
+                    let Some(old_node) = node_by_id.get(old.node_id.as_str()) else {
+                        // A node absent from the live set has lost its Agent; its
+                        // lease monitor / parent-death fence owns process cleanup.
+                        continue;
+                    };
+                    let mut stopping = (*old).clone();
+                    stopping.phase = "stopping".to_owned();
+                    stopping.detail = format!("retry-cleanup:{now}");
+                    let stop_token = match self.persist(StateCommand::Observe(ObservedRecord::from(stopping.clone()))).await {
+                        Ok(token) => token,
+                        Err(_) => return,
+                    };
+                    let stop = proto::ControlCommand {
+                        command_id: format!("retry-stop-{}-{}", old.workload_id, stop_token.index),
+                        workload_id: old.workload_id.clone(),
+                        action: "stop".to_owned(),
+                        fencing_term: stop_token.term,
+                        fencing_index: stop_token.index,
+                        payload: Vec::new(),
+                        deployment_id: deployment.id.clone(),
+                        replica_index,
+                        service_name: String::new(),
+                        container_port: 0,
+                        host_port: 0,
+                    };
+                    let (stopped, cleanup_detail) = match send_agent_command(&old_node.address, stop).await {
+                        Ok(result) if result.success => (true, "previous placement stopped before retry".to_owned()),
+                        Ok(result) => (false, format!("previous placement stop rejected: {}", result.detail)),
+                        Err(error) => (false, format!("previous placement stop failed: {error}")),
+                    };
+                    stopping.phase = if stopped { "stopped" } else { "failed" }.to_owned();
+                    stopping.fencing_term = stop_token.term;
+                    stopping.fencing_index = stop_token.index;
+                    stopping.detail = if stopped {
+                        format!("retry-cleanup:{now}:{cleanup_detail}")
+                    } else {
+                        format!("retry:{now}:{attempt}:{cleanup_detail}")
+                    };
+                    let _ = self.persist(StateCommand::Observe(ObservedRecord::from(stopping))).await;
+                    if !stopped {
+                        return;
+                    }
+                }
+
                 let starting = proto::AgentEvent {
                     node_id: node.node_id.clone(),
                     workload_id: workload_id.clone(),
