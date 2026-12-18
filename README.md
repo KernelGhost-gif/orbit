@@ -4,7 +4,7 @@
 
 > **Status: experimental foundation. Not a Docker or Kubernetes replacement yet.**
 >
-> The repository contains 13 Rust crates and a React + TypeScript dashboard scaffold. Integrated paths include OCI container launch, Linux bridge/veth networking, service DNS/port forwarding, persistent Raft consensus, generated tonic gRPC services, a fixed-membership peer transport, standalone node agents with expiring leases, and a Raft-backed scheduler/reconciler that dispatches workloads to Agents. The three-node six-replica rollout and leader-SIGKILL acceptance test is still being stabilized; volumes, live migration, authenticated telemetry and container-escape certification remain outstanding. Do not run untrusted production workloads on this build.
+> The repository contains 13 Rust crates and a React + TypeScript dashboard scaffold. Integrated paths include OCI container launch, Linux bridge/veth networking, service DNS/port forwarding, persistent Raft consensus, generated tonic gRPC services, fixed-membership peer transport, standalone node Agents with expiring leases, and a Raft-backed scheduler/reconciler. CI has passed the three-node/six-replica HTTP-readiness, rolling-update and leader-SIGKILL recovery gate on the current integration line. Dynamic membership, volumes, live migration, authenticated telemetry and container-escape certification remain outstanding. Do not run untrusted production workloads on this build.
 
 ## Design goals
 
@@ -68,7 +68,7 @@ Use the generated gRPC clients from the CLI:
     orbit service list
     orbit logs web --server http://127.0.0.1:9091
 
-The node join command registers an agent and its heartbeat lease; it does not mutate the Raft voting configuration. ORBIT_RAFT_PEERS is currently a static odd-member bootstrap list. The deployment API persists desired state, but the scheduler/reconciler is not yet integrated to place replicas or restart them on node loss.
+The node join command registers an Agent and its heartbeat lease; it does not mutate the Raft voting configuration. `ORBIT_RAFT_PEERS` remains a static odd-member bootstrap list. The deployment API commits desired state, and the scheduler/reconciler now places replicas, dispatches to Agents, records observed generations, applies HTTP readiness checks, performs max-surge/max-unavailable rollouts, and reschedules workloads after a node lease expires. Dynamic Raft membership is still not implemented.
 
 The dashboard in dashboard/ connects to ws://localhost:8080/ws by default. Its node cards remain demonstration data until authenticated live telemetry and deployment UI contracts are completed.
 
