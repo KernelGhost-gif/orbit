@@ -168,6 +168,9 @@ fn replica_attempt(detail: &str) -> u32 {
     }
 }
 
+const REPLICA_READINESS_TIMEOUT: Duration = Duration::from_secs(60);
+const REPLICA_STARTING_GRACE_MS: u64 = 75_000;
+
 fn retry_delay_ms(attempt: u32) -> u64 {
     5_000_u64
         .saturating_mul(1_u64.checked_shl(attempt.saturating_sub(1).min(6)).unwrap_or(64))
@@ -1095,13 +1098,13 @@ impl ApiState {
                         && event.detail.strip_prefix("starting:")
                             .and_then(|value| value.split(':').next())
                             .and_then(|value| value.parse::<u64>().ok())
-                            .is_some_and(|stamp| now.saturating_sub(stamp) < 45_000)
+                            .is_some_and(|stamp| now.saturating_sub(stamp) < REPLICA_STARTING_GRACE_MS)
                 }) {
-                    // Dispatch and readiness are bounded to roughly 28 seconds.
-                    // After 45 seconds, a starting observation is stale (for
-                    // example, its old leader lost the term before committing the
-                    // completion event). Allow the new leader to fence/stop that
-                    // attempt and retry it rather than freezing for five minutes.
+                    // Image pulls and unpacking run in the Agent's orbit CLI child.
+                    // Keep this grace period longer than the readiness deadline so
+                    // a new leader cannot duplicate a valid, still-starting pull.
+                    // After the grace expires, it fences/stops the prior attempt
+                    // and retries instead of freezing for several minutes.
                     return;
                 }
                 if current_events.iter().any(|event| {
@@ -1325,9 +1328,12 @@ impl ApiState {
                 completed.fencing_index = token.index;
                 match result {
                     Ok(response) if response.get_ref().success => {
-                        // A single wall-clock deadline bounds the complete readiness
-                        // phase; per-RPC deadlines alone would multiply across retries.
-                        let readiness_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+                        // Image pulls and unpacking happen inside the Agent's orbit
+                        // CLI child before the application starts. A 15-second window
+                        // can repeatedly kill a valid cold start while registry layers
+                        // are still downloading. One absolute deadline bounds the whole
+                        // phase without multiplying the per-RPC timeout on every retry.
+                        let readiness_deadline = tokio::time::Instant::now() + REPLICA_READINESS_TIMEOUT;
                         let mut healthy = false;
                         if let Some(client) = agent.as_mut() {
                             while tokio::time::Instant::now() < readiness_deadline {
@@ -1356,7 +1362,7 @@ impl ApiState {
                         completed.detail = if healthy {
                             fingerprint.clone()
                         } else {
-                            format!("retry:{now}:{attempt}:HTTP health probe did not become healthy within 15 seconds")
+                            format!("retry:{now}:{attempt}:HTTP health probe did not become healthy within {} seconds", REPLICA_READINESS_TIMEOUT.as_secs())
                         };
                     }
                     Ok(response) => {
