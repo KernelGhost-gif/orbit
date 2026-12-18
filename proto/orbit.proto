@@ -12,6 +12,7 @@ service ControlPlane {
   rpc Heartbeat(NodeHeartbeat) returns (HeartbeatReply);
   rpc WatchDesiredState(AgentStreamRequest) returns (stream DesiredState);
   rpc ReportObservedState(stream AgentEvent) returns (stream ControlCommand);
+  rpc ListReplicas(ListReplicasRequest) returns (ReplicaList);
 }
 service DeploymentService {
   rpc CreateDeployment(CreateDeploymentRequest) returns (DeploymentReply);
@@ -24,6 +25,7 @@ service Agent {
   rpc RenewLease(AgentLeaseRenewal) returns (AgentLeaseReply);
   rpc Execute(ControlCommand) returns (CommandResult);
   rpc StreamLogs(LogRequest) returns (stream LogEntry);
+  rpc InspectWorkload(InspectWorkloadRequest) returns (WorkloadInspection);
 }
 service Telemetry { rpc StreamTelemetry(TelemetryRequest) returns (stream NodeTelemetry); }
 
@@ -42,13 +44,18 @@ message NodeHeartbeat { string node_id = 1; uint64 sequence = 2; uint64 fencing_
 message HeartbeatReply { bool accepted = 1; uint64 control_plane_revision = 2; uint64 fencing_term = 3; uint64 fencing_index = 4; string reason = 5; }
 message AgentStreamRequest { string node_id = 1; uint64 last_seen_revision = 2; }
 message DesiredState { uint64 revision = 1; repeated WorkloadSpec workloads = 2; }
-message WorkloadSpec { string id = 1; string image = 2; uint32 replicas = 3; uint64 cpu_millis = 4; uint64 memory_bytes = 5; uint64 disk_bytes = 6; uint64 fencing_term = 7; uint64 fencing_index = 8; }
-message AgentEvent { string node_id = 1; string workload_id = 2; string phase = 3; uint64 fencing_term = 4; uint64 fencing_index = 5; string detail = 6; }
-message ControlCommand { string command_id = 1; string workload_id = 2; string action = 3; uint64 fencing_term = 4; uint64 fencing_index = 5; bytes payload = 6; }
+message WorkloadSpec { string id = 1; string image = 2; uint32 replicas = 3; uint64 cpu_millis = 4; uint64 memory_bytes = 5; uint64 disk_bytes = 6; uint64 fencing_term = 7; uint64 fencing_index = 8; repeated string command = 9; string service_name = 10; uint32 container_port = 11; uint32 host_port = 12; optional uint32 max_surge = 13; optional uint32 max_unavailable = 14; }
+message AgentEvent { string node_id = 1; string workload_id = 2; string phase = 3; uint64 fencing_term = 4; uint64 fencing_index = 5; string detail = 6; string deployment_id = 7; uint32 replica_index = 8; string address = 9; }
+message ControlCommand { string command_id = 1; string workload_id = 2; string action = 3; uint64 fencing_term = 4; uint64 fencing_index = 5; bytes payload = 6; string deployment_id = 7; uint32 replica_index = 8; string service_name = 9; uint32 container_port = 10; uint32 host_port = 11; }
 message CommandResult { string command_id = 1; bool success = 2; string detail = 3; }
 message AgentLeaseRenewal { string node_id = 1; uint64 fencing_term = 2; uint64 fencing_index = 3; uint32 lease_duration_ms = 4; }
 message AgentLeaseReply { bool accepted = 1; uint64 fencing_term = 2; uint64 fencing_index = 3; uint64 lease_expires_unix_ms = 4; string reason = 5; }
 message LogRequest { string workload_id = 1; uint64 since_unix_ms = 2; }
+message InspectWorkloadRequest { string workload_id = 1; }
+message WorkloadInspection { string workload_id = 1; string state = 2; int32 pid = 3; int32 exit_code = 4; }
+message ListReplicasRequest { string deployment_id = 1; }
+message ReplicaStatus { string deployment_id = 1; uint32 replica_index = 2; string workload_id = 3; string node_id = 4; string phase = 5; string address = 6; uint64 fencing_term = 7; uint64 fencing_index = 8; string detail = 9; }
+message ReplicaList { uint64 revision = 1; repeated ReplicaStatus replicas = 2; }
 message TelemetryRequest { string node_id = 1; uint32 interval_ms = 2; }
 message NodeTelemetry { string node_id = 1; uint64 timestamp_unix_ms = 2; uint64 cpu_used_millis = 3; uint64 memory_used_bytes = 4; uint64 disk_used_bytes = 5; uint64 network_rtt_micros = 6; bool healthy = 7; }
 message CreateDeploymentRequest { WorkloadSpec workload = 1; }

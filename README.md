@@ -4,11 +4,11 @@
 
 > **Status: experimental foundation. Not a Docker or Kubernetes replacement yet.**
 >
-> The repository contains 13 Rust crates and a React + TypeScript dashboard scaffold. Verified vertical slices now include OCI container launch, Linux bridge/veth networking, service DNS/port forwarding, persistent Raft consensus, generated tonic gRPC services, a fixed-membership peer transport, standalone node agents with expiring leases, and a three-process leader-SIGKILL failover test. The scheduler/reconciler is not yet wired to place and recover workloads across those nodes; volumes, live migration, authenticated telemetry and container-escape certification remain outstanding. Do not run untrusted production workloads on this build.
+> The repository contains 13 Rust crates and a React + TypeScript dashboard scaffold. Integrated paths include OCI container launch, Linux bridge/veth networking, service DNS/port forwarding, persistent Raft consensus, generated tonic gRPC services, fixed-membership peer transport, standalone node Agents with expiring leases, and a Raft-backed scheduler/reconciler. CI has passed the three-node/six-replica HTTP-readiness, rolling-update and leader-SIGKILL recovery gate on the current integration line. Dynamic membership, volumes, live migration, authenticated telemetry and container-escape certification remain outstanding. Do not run untrusted production workloads on this build.
 
 ## Design goals
 
-- Linux namespaces, cgroup v2, OverlayFS, pivot_root, capability reduction, and seccomp-BPF.
+- Linux namespaces, cgroup v2, OverlayFS, pivot_root, a minimal user-namespace capability set, and seccomp-BPF.
 - A single-threaded re-exec boundary; never run Rust child setup code after forking a multithreaded Tokio process.
 - OCI path and whiteout policy that rejects lexical archive traversal.
 - Raw Netlink framing and cluster address-allocation primitives without networking shell commands.
@@ -25,7 +25,7 @@
 | orbit-cgroups | cgroup v2 CPU, memory, swap and PID limit writer |
 | orbit-filesystem | private mount propagation, OverlayFS mount preconditions, proc/sys helpers and pivot_root |
 | orbit-image | Docker Hub OCI manifest/layer pull, digest checks, whiteouts, staged extraction and symlink-escape rejection |
-| orbit-runtime | single-threaded re-exec supervisor, namespace/cgroup handshake, OverlayFS/pivot_root, seccomp, capability reduction and PID 1 reaping |
+| orbit-runtime | single-threaded re-exec supervisor, namespace/cgroup handshake, OverlayFS/pivot_root, seccomp, minimal user-namespace capabilities and PID 1 reaping |
 | orbit-network | raw NETLINK_ROUTE bridge/veth/address/route/VXLAN operations, IPAM, service DNS and TCP/UDP forwarding |
 | orbit-consensus | PreVote/election, AppendEntries replication, conflict backtracking, majority commit/apply, ReadIndex, atomic snapshots, WAL compaction and fencing epochs |
 | orbit-scheduler | resource-feasibility checks, weighted placement and anti-affinity |
@@ -44,7 +44,7 @@ Run an OCI image using the integrated runtime:
 
     sudo ORBIT_CGROUP_ROOT=/sys/fs/cgroup cargo run -p orbit-cli -- run --cpu 1 --memory 256M --pids 128 alpine:latest -- /bin/sh
 
-The command pulls the platform-matched Alpine manifest from Docker Hub, validates layer digests and archive paths, installs the rootfs cache, starts a fresh `orbit` re-exec helper, creates the namespace child, installs UID/GID maps and cgroup limits before release, and launches the command under the container PID 1 supervisor. Hosts using systemd delegation should set `ORBIT_CGROUP_ROOT` to a delegated cgroup v2 subtree with the requested controllers enabled. The privileged Alpine kernel gate is part of CI and must be green for the exact commit; that gate is not a production security certification.
+The command pulls the platform-matched Alpine manifest from Docker Hub, validates layer digests and archive paths, installs the rootfs cache, starts a fresh `orbit` re-exec helper, creates the namespace child, installs UID/GID maps and cgroup limits before release, and launches the command under the container PID 1 supervisor. In the rootful path, the user namespace maps container IDs 0–65,535 and leaves supplementary-group changes enabled; the current non-root fallback maps only the invoking UID/GID and denies `setgroups`, so images that require additional numeric users need subordinate-ID/newuidmap support that is not implemented yet. Before workload exec, ORBIT retains only namespace-scoped `CAP_CHOWN`, `CAP_SETGID`, and `CAP_SETUID`; `CAP_NET_BIND_SERVICE` and all other capabilities are removed from the bounding set. The private network namespace sets `ip_unprivileged_port_start=0`, allowing a non-root worker to bind service port 80 without that capability or changing the host setting. Hosts using systemd delegation should set `ORBIT_CGROUP_ROOT` to a delegated cgroup v2 subtree with the requested controllers enabled. The privileged Alpine kernel gate is part of CI and must be green for the exact commit; that gate is not a production security certification.
 
     cargo fmt --all
     cargo clippy --workspace --all-targets -- -D warnings
@@ -68,7 +68,7 @@ Use the generated gRPC clients from the CLI:
     orbit service list
     orbit logs web --server http://127.0.0.1:9091
 
-The node join command registers an agent and its heartbeat lease; it does not mutate the Raft voting configuration. ORBIT_RAFT_PEERS is currently a static odd-member bootstrap list. The deployment API persists desired state, but the scheduler/reconciler is not yet integrated to place replicas or restart them on node loss.
+The node join command registers an Agent and its heartbeat lease; it does not mutate the Raft voting configuration. `ORBIT_RAFT_PEERS` remains a static odd-member bootstrap list. The deployment API commits desired state, and the scheduler/reconciler now places replicas, dispatches to Agents, records observed generations, applies HTTP readiness checks, performs max-surge/max-unavailable rollouts, and reschedules workloads after a node lease expires. Dynamic Raft membership is still not implemented.
 
 The dashboard in dashboard/ connects to ws://localhost:8080/ws by default. Its node cards remain demonstration data until authenticated live telemetry and deployment UI contracts are completed.
 
@@ -86,7 +86,7 @@ Run the torn-tail fault test:
 
 Read docs/architecture.md, docs/threat-model.md, docs/protocol.md, and docs/release-readiness.md before running privileged code.
 
-The seccomp filter is a deny-list baseline, not a complete allow-list. OCI extraction is staged and path/symlink checked, but is not an openat2-based defense against a concurrent local attacker. Gate 2 verifies bridge/veth networking, DNS A/AAAA behavior and TCP/UDP forwarding; cross-node VXLAN routing has not been validated. Gap 4 verifies configured tonic Raft peer transport, quorum commits/ReadIndex, deployment CRUD, node registration/heartbeats, standalone agent leases, workload fencing, logs, CLI clients, and three-process leader failover. Dynamic Raft membership, control-plane scheduling/reconciliation, persistent volumes, and API authentication remain incomplete.
+The seccomp filter is a deny-list baseline, not a complete allow-list. The retained CHOWN/SETGID/SETUID capabilities are scoped to the workload user namespace; they are required for ordinary OCI image ownership and identity transitions, but are not a substitute for a complete hostile-workload sandbox. OCI extraction is staged and path/symlink checked, but is not an openat2-based defense against a concurrent local attacker. Gate 2 verifies bridge/veth networking, DNS A/AAAA behavior and TCP/UDP forwarding; cross-node VXLAN routing has not been validated. Gap 5 connects committed desired state to scheduling and Agent dispatch; the real three-node/six-replica rollout, readiness and node-SIGKILL acceptance gate remains under verification. Dynamic Raft membership, persistent volumes, and API authentication remain incomplete.
 
 ## Verification
 

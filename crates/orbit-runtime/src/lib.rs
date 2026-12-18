@@ -284,6 +284,17 @@ fn child_mount_setup(config: &ChildConfig) -> io::Result<()> {
     mount_proc(&merged.join("proc"))?;
     mount_sys_read_only(&merged.join("sys"))?;
 
+    // Every ORBIT container has a private network namespace, even when no
+    // host veth is attached. Lower only that namespace's privileged-port threshold
+    // so workloads can bind conventional service ports (for example nginx:80)
+    // with only the namespace-scoped CHOWN/SETGID/SETUID baseline retained.
+    // This does not alter the host
+    // network namespace or grant CAP_NET_BIND_SERVICE.
+    fs::write(
+        merged.join("proc/sys/net/ipv4/ip_unprivileged_port_start"),
+        b"0\n",
+    )?;
+
     if let Some(dns_server) = config.dns_server {
         let etc = ensure_mount_directory(&merged, Path::new("etc"))?;
         let resolver = etc.join("resolv.conf");
@@ -518,7 +529,7 @@ pub fn install_seccomp() -> io::Result<()> {
     Ok(())
 }
 
-pub fn drop_all_capabilities() -> io::Result<()> {
+pub fn set_minimal_workload_capabilities() -> io::Result<()> {
     #[repr(C)]
     struct CapHeader { version: u32, pid: i32 }
     #[repr(C)]
@@ -526,8 +537,30 @@ pub fn drop_all_capabilities() -> io::Result<()> {
     struct CapData { effective: u32, permitted: u32, inheritable: u32 }
     const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 
+    // Standard image startup needs these namespace-scoped capabilities to fix
+    // ownership and drop from root to the image's configured worker UID/GID.
+    // The user namespace contains their authority; host networking, mounts,
+    // devices, raw sockets and all other capabilities remain unavailable.
+    const CAP_CHOWN: libc::c_int = 0;
+    const CAP_SETGID: libc::c_int = 6;
+    const CAP_SETUID: libc::c_int = 7;
     const CAP_SETPCAP: libc::c_int = 8;
-    for capability in (0..=40).filter(|capability| *capability != CAP_SETPCAP) {
+    const RETAINED_CAPABILITIES: [libc::c_int; 3] = [CAP_CHOWN, CAP_SETGID, CAP_SETUID];
+    let mut capability_mask = 0_u32;
+    for capability in RETAINED_CAPABILITIES {
+        // SAFETY: PR_CAPBSET_READ receives only the scalar capability number.
+        let present = unsafe { libc::prctl(libc::PR_CAPBSET_READ, capability, 0, 0, 0) };
+        if present != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("required container capability {capability} is absent from the bounding set"),
+            ));
+        }
+        capability_mask |= 1_u32 << capability;
+    }
+    for capability in (0..=40).filter(|capability| {
+        *capability != CAP_SETPCAP && !RETAINED_CAPABILITIES.contains(capability)
+    }) {
         // PR_CAPBSET_READ distinguishes capabilities already absent from the bounding set.
         // SAFETY: PR_CAPBSET_READ receives only a scalar capability index.
         let present = unsafe { libc::prctl(libc::PR_CAPBSET_READ, capability, 0, 0, 0) };
@@ -558,7 +591,10 @@ pub fn drop_all_capabilities() -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     let header = CapHeader { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
-    let data = [CapData { effective: 0, permitted: 0, inheritable: 0 }; 2];
+    let data = [
+        CapData { effective: capability_mask, permitted: capability_mask, inheritable: 0 },
+        CapData { effective: 0, permitted: 0, inheritable: 0 },
+    ];
     // SAFETY: header and data follow the Linux capset v3 ABI and are valid for syscall duration.
     if unsafe { libc::syscall(libc::SYS_capset, &header, data.as_ptr()) } == -1 {
         return Err(io::Error::last_os_error());
@@ -568,7 +604,7 @@ pub fn drop_all_capabilities() -> io::Result<()> {
 
 fn orbit_runtime_close_fds_and_drop_privileges() -> io::Result<()> {
     close_inherited_fds()?;
-    drop_all_capabilities()?;
+    set_minimal_workload_capabilities()?;
     install_seccomp()
 }
 

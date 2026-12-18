@@ -11,17 +11,23 @@ use orbit_consensus::{
     RaftRole,
     RequestVoteRequest,
 };
-use orbit_core::FencingToken;
+use orbit_core::{FencingToken, ResourceVector};
+use orbit_network::{NetlinkRoute, ServiceDns};
+use orbit_scheduler::{choose_node, NodeCapacity, Strategy, Workload};
 use serde::{Deserialize, Serialize};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::fs;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command as TokioCommand};
+use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::Stream;
@@ -55,8 +61,26 @@ struct WorkloadRecord {
     cpu_millis: u64,
     memory_bytes: u64,
     disk_bytes: u64,
+    #[serde(default = "default_nginx_command")]
+    command: Vec<String>,
+    #[serde(default)]
+    service_name: String,
+    #[serde(default = "default_container_port")]
+    container_port: u32,
+    #[serde(default)]
+    host_port: u32,
+    #[serde(default = "default_max_surge")]
+    max_surge: u32,
+    #[serde(default)]
+    max_unavailable: u32,
     fencing: FencingToken,
 }
+
+fn default_nginx_command() -> Vec<String> {
+    vec!["nginx".to_owned(), "-g".to_owned(), "daemon off;".to_owned()]
+}
+fn default_container_port() -> u32 { 80 }
+fn default_max_surge() -> u32 { 1 }
 
 impl WorkloadRecord {
     fn from_proto(workload: proto::WorkloadSpec) -> Result<Self, Status> {
@@ -65,13 +89,32 @@ impl WorkloadRecord {
         if workload.replicas == 0 || workload.cpu_millis == 0 || workload.memory_bytes == 0 {
             return Err(Status::invalid_argument("replicas, CPU and memory must be positive"));
         }
+        let id = workload.id;
+        let service_name = if workload.service_name.is_empty() { id.clone() } else { workload.service_name };
+        validate_name(&service_name, "service name")?;
+        let container_port = if workload.container_port == 0 { 80 } else { workload.container_port };
+        if container_port > u16::MAX as u32 || workload.host_port > u16::MAX as u32 {
+            return Err(Status::invalid_argument("service ports must be within 1..65535"));
+        }
+        let command = if workload.command.is_empty() { default_nginx_command() } else { workload.command };
+        let max_surge = workload.max_surge.unwrap_or(1);
+        let max_unavailable = workload.max_unavailable.unwrap_or(0);
+        if max_surge == 0 && max_unavailable == 0 {
+            return Err(Status::invalid_argument("rolling updates require max_surge or max_unavailable greater than zero"));
+        }
         Ok(Self {
-            id: workload.id,
+            id,
             image: workload.image,
             replicas: workload.replicas,
             cpu_millis: workload.cpu_millis,
             memory_bytes: workload.memory_bytes,
             disk_bytes: workload.disk_bytes,
+            command,
+            service_name,
+            container_port,
+            host_port: workload.host_port,
+            max_surge,
+            max_unavailable,
             fencing: FencingToken {
                 term: workload.fencing_term,
                 index: workload.fencing_index,
@@ -89,8 +132,50 @@ impl WorkloadRecord {
             disk_bytes: self.disk_bytes,
             fencing_term: self.fencing.term,
             fencing_index: self.fencing.index,
+            command: self.command.clone(),
+            service_name: self.service_name.clone(),
+            container_port: self.container_port,
+            host_port: self.host_port,
+            max_surge: Some(self.max_surge),
+            max_unavailable: Some(self.max_unavailable),
         }
     }
+}
+
+fn replica_workload_id(deployment: &WorkloadRecord, replica_index: u32, fingerprint: &str) -> String {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    deployment.id.hash(&mut hasher);
+    replica_index.hash(&mut hasher);
+    fingerprint.hash(&mut hasher);
+    format!("w{:016x}", hasher.finish())
+}
+
+fn is_active_replica_phase(phase: &str) -> bool {
+    matches!(phase, "starting" | "running" | "unhealthy" | "stopping" | "failed")
+}
+
+fn replica_attempt(detail: &str) -> u32 {
+    let mut parts = detail.split(':');
+    match parts.next() {
+        Some("retry") => {
+            let _timestamp = parts.next();
+            parts.next().and_then(|value| value.parse::<u32>().ok()).unwrap_or(0)
+        }
+        Some("starting") => {
+            let _timestamp = parts.next();
+            parts.next().and_then(|value| value.parse::<u32>().ok()).unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+const REPLICA_READINESS_TIMEOUT: Duration = Duration::from_secs(60);
+const REPLICA_STARTING_GRACE_MS: u64 = 75_000;
+
+fn retry_delay_ms(attempt: u32) -> u64 {
+    5_000_u64
+        .saturating_mul(1_u64.checked_shl(attempt.saturating_sub(1).min(6)).unwrap_or(64))
+        .min(300_000)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -101,6 +186,12 @@ struct ObservedRecord {
     fencing_term: u64,
     fencing_index: u64,
     detail: String,
+    #[serde(default)]
+    deployment_id: String,
+    #[serde(default)]
+    replica_index: u32,
+    #[serde(default)]
+    address: String,
 }
 
 impl From<proto::AgentEvent> for ObservedRecord {
@@ -112,6 +203,9 @@ impl From<proto::AgentEvent> for ObservedRecord {
             fencing_term: event.fencing_term,
             fencing_index: event.fencing_index,
             detail: event.detail,
+            deployment_id: event.deployment_id,
+            replica_index: event.replica_index,
+            address: event.address,
         }
     }
 }
@@ -147,7 +241,7 @@ impl ClusterStore {
             }
             StateCommand::Observe(event) => {
                 self.observations.insert(
-                    format!("{}:{}", event.node_id, event.workload_id),
+                    event.workload_id.clone(),
                     proto::AgentEvent {
                         node_id: event.node_id,
                         workload_id: event.workload_id,
@@ -155,6 +249,9 @@ impl ClusterStore {
                         fencing_term: event.fencing_term,
                         fencing_index: event.fencing_index,
                         detail: event.detail,
+                        deployment_id: event.deployment_id,
+                        replica_index: event.replica_index,
+                        address: event.address,
                     },
                 );
             }
@@ -169,6 +266,26 @@ impl ClusterStore {
         }
     }
 
+    fn replica_statuses(&self, deployment_id: &str) -> Vec<proto::ReplicaStatus> {
+        self.observations.values()
+            .filter(|event| {
+                let owner = if event.deployment_id.is_empty() { &event.workload_id } else { &event.deployment_id };
+                owner == deployment_id
+            })
+            .map(|event| proto::ReplicaStatus {
+                deployment_id: if event.deployment_id.is_empty() { event.workload_id.clone() } else { event.deployment_id.clone() },
+                replica_index: event.replica_index,
+                workload_id: event.workload_id.clone(),
+                node_id: event.node_id.clone(),
+                phase: event.phase.clone(),
+                address: event.address.clone(),
+                fencing_term: event.fencing_term,
+                fencing_index: event.fencing_index,
+                detail: event.detail.clone(),
+            })
+            .collect()
+    }
+
     fn replay(bytes: &[u8], revision: u64) -> Result<Self, Status> {
         let mut store = Self::default();
         for line in bytes.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
@@ -180,6 +297,36 @@ impl ClusterStore {
     }
 }
 
+#[derive(Default)]
+struct NetworkRuntime {
+    dns: ServiceDns,
+    dns_names: std::collections::BTreeSet<String>,
+    dns_udp: Option<tokio::task::JoinHandle<()>>,
+    dns_tcp: Option<tokio::task::JoinHandle<()>>,
+}
+
+
+fn raft_random_seed(node_id: &str) -> u64 {
+    let identity = node_id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        hash.wrapping_mul(0x100_0000_01b3).wrapping_add(u64::from(byte))
+    });
+    let clock = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            duration.as_secs().rotate_left(23) ^ u64::from(duration.subsec_nanos())
+        });
+    let process = u64::from(std::process::id()).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    // SplitMix64 finalizer: stable identity is mixed with per-process entropy so
+    // nodes with adjacent IDs do not repeat correlated election schedules.
+    let mut seed = identity ^ clock.rotate_left(17) ^ process;
+    seed ^= seed >> 30;
+    seed = seed.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    seed ^= seed >> 27;
+    seed = seed.wrapping_mul(0x94d0_49bb_1331_11eb);
+    seed ^= seed >> 31;
+    seed.max(1)
+}
+
 #[derive(Clone)]
 pub struct ApiState {
     raft: Arc<Mutex<RaftEngine>>,
@@ -187,15 +334,15 @@ pub struct ApiState {
     desired_updates: broadcast::Sender<proto::DesiredState>,
     read_context: Arc<AtomicU64>,
     peers: Arc<BTreeMap<String, Channel>>,
+    reconcile_gate: Arc<AsyncMutex<()>>,
+    network: Arc<AsyncMutex<NetworkRuntime>>,
 }
 
 impl ApiState {
     pub fn open(state_dir: &Path) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         fs::create_dir_all(state_dir)?;
         let node_id = std::env::var("ORBIT_NODE_ID").unwrap_or_else(|_| "orbit-control".to_owned());
-        let random_seed = node_id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            hash.wrapping_mul(0x100_0000_01b3).wrapping_add(u64::from(byte))
-        }).max(1);
+        let random_seed = raft_random_seed(&node_id);
         let mut peers = BTreeMap::new();
         if let Ok(raw) = std::env::var("ORBIT_RAFT_PEERS") {
             for item in raw.split(',').filter(|item| !item.is_empty()) {
@@ -215,8 +362,8 @@ impl ApiState {
         let config = RaftConfig {
             id: node_id,
             peers: peer_ids,
-            election_timeout_min_ms: 250,
-            election_timeout_max_ms: 550,
+            election_timeout_min_ms: 300,
+            election_timeout_max_ms: 700,
             heartbeat_interval_ms: 50,
             random_seed,
         };
@@ -233,6 +380,8 @@ impl ApiState {
             desired_updates,
             read_context: Arc::new(AtomicU64::new(1)),
             peers: Arc::new(peers),
+            reconcile_gate: Arc::new(AsyncMutex::new(())),
+            network: Arc::new(AsyncMutex::new(NetworkRuntime::default())),
         })
     }
 
@@ -243,15 +392,29 @@ impl ApiState {
     }
 
     pub fn start_driver(&self) {
-        if self.peers.is_empty() {
-            return;
-        }
-        let state = self.clone();
+        // Raft heartbeats and elections must not wait behind workload reconciliation.
+        // Reconciliation performs network I/O, container dispatch and HTTP readiness
+        // probes; any of those can take seconds, while Raft election deadlines are
+        // intentionally sub-second.
+        let consensus_state = self.clone();
         tokio::spawn(async move {
-            let mut timer = tokio::time::interval(Duration::from_millis(40));
+            let mut timer = tokio::time::interval(Duration::from_millis(20));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 timer.tick().await;
-                state.drive_consensus_once().await;
+                if !consensus_state.peers.is_empty() {
+                    consensus_state.drive_consensus_once().await;
+                }
+            }
+        });
+
+        let reconcile_state = self.clone();
+        tokio::spawn(async move {
+            let mut timer = tokio::time::interval(Duration::from_millis(500));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                timer.tick().await;
+                reconcile_state.reconcile_once().await;
             }
         });
     }
@@ -266,21 +429,37 @@ impl ApiState {
         };
 
         if let Some(request) = pre_vote {
+            // Issue every peer request concurrently and consume replies as they
+            // arrive. Waiting for a dead peer before contacting a live voter can
+            // exceed the 250–550 ms election window and prevent a quorum.
+            let mut pending = FuturesUnordered::new();
+            for (peer, channel) in self.peers.iter().map(|(peer, channel)| {
+                (peer.clone(), channel.clone())
+            }) {
+                let prospective_term = request.prospective_term;
+                let candidate_id = request.candidate_id.clone();
+                let last_log_index = request.last_log_index;
+                let last_log_term = request.last_log_term;
+                pending.push(async move {
+                    let mut client = proto::consensus_client::ConsensusClient::new(channel);
+                    let response = client.request_vote(Request::new(proto::VoteRequest {
+                        term: prospective_term,
+                        candidate_id,
+                        last_log_index,
+                        last_log_term,
+                        pre_vote: true,
+                    })).await;
+                    (peer, response)
+                });
+            }
+
             let mut election = None;
-            for (peer, channel) in self.peers.iter() {
-                let mut client = proto::consensus_client::ConsensusClient::new(channel.clone());
-                let response = client.request_vote(Request::new(proto::VoteRequest {
-                    term: request.prospective_term,
-                    candidate_id: request.candidate_id.clone(),
-                    last_log_index: request.last_log_index,
-                    last_log_term: request.last_log_term,
-                    pre_vote: true,
-                })).await;
+            while let Some((peer, response)) = pending.next().await {
                 let Ok(response) = response else { continue; };
                 let response = response.into_inner();
                 let result = match self.raft.lock() {
                     Ok(mut raft) => raft.record_pre_vote_response(
-                        peer,
+                        &peer,
                         request.prospective_term,
                         &orbit_consensus::PreVoteResponse {
                             term: response.term,
@@ -297,26 +476,46 @@ impl ApiState {
             }
 
             if let Some(vote_request) = election {
-                for (peer, channel) in self.peers.iter() {
-                    let mut client = proto::consensus_client::ConsensusClient::new(channel.clone());
-                    let response = client.request_vote(Request::new(proto::VoteRequest {
-                        term: vote_request.term,
-                        candidate_id: vote_request.candidate_id.clone(),
-                        last_log_index: vote_request.last_log_index,
-                        last_log_term: vote_request.last_log_term,
-                        pre_vote: false,
-                    })).await;
+                let mut votes = FuturesUnordered::new();
+                for (peer, channel) in self.peers.iter().map(|(peer, channel)| {
+                    (peer.clone(), channel.clone())
+                }) {
+                    let term = vote_request.term;
+                    let candidate_id = vote_request.candidate_id.clone();
+                    let last_log_index = vote_request.last_log_index;
+                    let last_log_term = vote_request.last_log_term;
+                    votes.push(async move {
+                        let mut client = proto::consensus_client::ConsensusClient::new(channel);
+                        let response = client.request_vote(Request::new(proto::VoteRequest {
+                            term,
+                            candidate_id,
+                            last_log_index,
+                            last_log_term,
+                            pre_vote: false,
+                        })).await;
+                        (peer, response)
+                    });
+                }
+
+                while let Some((peer, response)) = votes.next().await {
                     let Ok(response) = response else { continue; };
                     let response = response.into_inner();
-                    if let Ok(mut raft) = self.raft.lock() {
-                        let _ = raft.record_vote_response(
-                            peer,
-                            &orbit_consensus::RequestVoteResponse {
-                                term: response.term,
-                                vote_granted: response.vote_granted,
-                            },
-                            unix_time_ms(),
-                        );
+                    let became_leader = match self.raft.lock() {
+                        Ok(mut raft) => {
+                            let _ = raft.record_vote_response(
+                                &peer,
+                                &orbit_consensus::RequestVoteResponse {
+                                    term: response.term,
+                                    vote_granted: response.vote_granted,
+                                },
+                                unix_time_ms(),
+                            );
+                            raft.role() == RaftRole::Leader
+                        }
+                        Err(_) => return,
+                    };
+                    if became_leader {
+                        break;
                     }
                 }
             }
@@ -330,82 +529,146 @@ impl ApiState {
     }
 
     async fn replicate_round(&self) {
-        for (peer, channel) in self.peers.iter() {
-            let request = {
-                let raft = match self.raft.lock() {
-                    Ok(raft) => raft,
-                    Err(_) => return,
-                };
-                raft.append_entries_for(peer, 128)
-            };
+        enum PeerReplicationResult {
+            Append(orbit_consensus::AppendEntriesResponse),
+            Snapshot { index: u64, accepted: bool },
+        }
 
-            match request {
-                Ok(request) => {
-                    let wire = proto::AppendEntriesRequest {
-                        term: request.term,
-                        leader_id: request.leader_id,
-                        previous_log_index: request.previous_log_index,
-                        previous_log_term: request.previous_log_term,
-                        entries: request.entries.into_iter().map(|entry| proto::LogEntry {
-                            term: entry.term,
-                            index: entry.index,
-                            crc32: crc32fast::hash(&entry.payload),
-                            command: entry.payload,
-                            workload_id: String::new(),
-                            timestamp_unix_ms: 0,
-                        }).collect(),
-                        leader_commit: request.leader_commit,
+        let (term, required_log_index, required_remote_acks) = match self.raft.lock() {
+            Ok(raft) if raft.role() == RaftRole::Leader => (
+                raft.current_term(),
+                raft.last_log_index(),
+                raft.quorum_size().saturating_sub(1),
+            ),
+            _ => return,
+        };
+        if required_remote_acks == 0 {
+            return;
+        }
+
+        let mut pending = FuturesUnordered::new();
+        for (peer, channel) in self.peers.iter().map(|(peer, channel)| {
+            (peer.clone(), channel.clone())
+        }) {
+            let state = self.clone();
+            pending.push(async move {
+                let request = {
+                    let raft = match state.raft.lock() {
+                        Ok(raft) => raft,
+                        Err(_) => return (peer, None),
                     };
-                    let mut client = proto::consensus_client::ConsensusClient::new(channel.clone());
-                    let Ok(response) = client.append_entries(Request::new(wire)).await else { continue; };
-                    let response = response.into_inner();
-                    if let Ok(mut raft) = self.raft.lock() {
-                        let _ = raft.record_append_response(
-                            peer,
-                            &orbit_consensus::AppendEntriesResponse {
-                                term: response.term,
-                                success: response.success,
-                                match_index: response.match_index,
-                                conflict_index: response.conflict_index,
-                                conflict_term: response.conflict_term,
-                            },
-                        );
+                    raft.append_entries_for(&peer, 128)
+                };
+
+                let result = match request {
+                    Ok(request) => {
+                        let wire = proto::AppendEntriesRequest {
+                            term: request.term,
+                            leader_id: request.leader_id,
+                            previous_log_index: request.previous_log_index,
+                            previous_log_term: request.previous_log_term,
+                            entries: request.entries.into_iter().map(|entry| proto::LogEntry {
+                                term: entry.term,
+                                index: entry.index,
+                                crc32: crc32fast::hash(&entry.payload),
+                                command: entry.payload,
+                                workload_id: String::new(),
+                                timestamp_unix_ms: 0,
+                            }).collect(),
+                            leader_commit: request.leader_commit,
+                        };
+                        let mut client = proto::consensus_client::ConsensusClient::new(channel);
+                        client.append_entries(Request::new(wire)).await.ok().map(|response| {
+                            PeerReplicationResult::Append({
+                                let response = response.into_inner();
+                                orbit_consensus::AppendEntriesResponse {
+                                    term: response.term,
+                                    success: response.success,
+                                    match_index: response.match_index,
+                                    conflict_index: response.conflict_index,
+                                    conflict_term: response.conflict_term,
+                                }
+                            })
+                        })
                     }
-                }
-                Err(orbit_consensus::RaftError::InvalidSnapshot(_)) => {
-                    let snapshot = {
-                        let raft = match self.raft.lock() {
-                            Ok(raft) => raft,
-                            Err(_) => return,
+                    Err(orbit_consensus::RaftError::InvalidSnapshot(_)) => {
+                        let snapshot = {
+                            let raft = match state.raft.lock() {
+                                Ok(raft) => raft,
+                                Err(_) => return (peer, None),
+                            };
+                            let chunks = match raft.snapshot_chunks(0, 64 * 1024) {
+                                Ok(chunks) => chunks,
+                                Err(_) => return (peer, None),
+                            };
+                            (raft.id().to_owned(), raft.snapshot().last_included_index, chunks)
                         };
-                        let snapshot = raft.snapshot();
-                        let chunks = match raft.snapshot_chunks(0, 64 * 1024) {
-                            Ok(chunks) => chunks,
-                            Err(_) => continue,
-                        };
-                        (raft.id().to_owned(), snapshot.last_included_index, chunks)
+                        let (leader_id, last_included_index, chunks) = snapshot;
+                        let wire_chunks = chunks.into_iter().map(move |chunk| proto::SnapshotChunk {
+                            term: chunk.term,
+                            last_included_index: chunk.last_included_index,
+                            last_included_term: chunk.last_included_term,
+                            offset: chunk.offset,
+                            data: chunk.data,
+                            done: chunk.done,
+                            total_length: chunk.total_length,
+                            checksum: chunk.checksum,
+                            leader_id: leader_id.clone(),
+                        });
+                        let mut client = proto::consensus_client::ConsensusClient::new(channel);
+                        client.install_snapshot(tokio_stream::iter(wire_chunks)).await.ok().map(|response| {
+                            PeerReplicationResult::Snapshot {
+                                index: last_included_index,
+                                accepted: response.into_inner().accepted,
+                            }
+                        })
+                    }
+                    Err(_) => None,
+                };
+                (peer, result)
+            });
+        }
+
+        let mut acknowledged = 0_usize;
+        while let Some((peer, result)) = pending.next().await {
+            let Some(result) = result else { continue; };
+            let current_term_ack = match result {
+                PeerReplicationResult::Append(response) => {
+                    let acknowledged = response.success
+                        && response.term == term
+                        && response.match_index >= required_log_index;
+                    let mut raft = match self.raft.lock() {
+                        Ok(raft) => raft,
+                        Err(_) => return,
                     };
-                    let (leader_id, last_included_index, chunks) = snapshot;
-                    let wire_chunks = chunks.into_iter().map(move |chunk| proto::SnapshotChunk {
-                        term: chunk.term,
-                        last_included_index: chunk.last_included_index,
-                        last_included_term: chunk.last_included_term,
-                        offset: chunk.offset,
-                        data: chunk.data,
-                        done: chunk.done,
-                        total_length: chunk.total_length,
-                        checksum: chunk.checksum,
-                        leader_id: leader_id.clone(),
-                    });
-                    let mut client = proto::consensus_client::ConsensusClient::new(channel.clone());
-                    let Ok(response) = client.install_snapshot(tokio_stream::iter(wire_chunks)).await else { continue; };
-                    if response.into_inner().accepted
-                        && let Ok(mut raft) = self.raft.lock()
-                    {
-                        let _ = raft.record_snapshot_response(peer, last_included_index);
+                    let _ = raft.record_append_response(&peer, &response);
+                    if raft.role() != RaftRole::Leader || raft.current_term() != term {
+                        return;
                     }
+                    acknowledged
                 }
-                Err(_) => continue,
+                PeerReplicationResult::Snapshot { index, accepted } => {
+                    let mut raft = match self.raft.lock() {
+                        Ok(raft) => raft,
+                        Err(_) => return,
+                    };
+                    if accepted {
+                        let _ = raft.record_snapshot_response(&peer, index);
+                    }
+                    if raft.role() != RaftRole::Leader || raft.current_term() != term {
+                        return;
+                    }
+                    accepted && index >= required_log_index
+                }
+            };
+            if current_term_ack {
+                acknowledged = acknowledged.saturating_add(1);
+                if acknowledged >= required_remote_acks {
+                    // We have a current-term majority. Drop any slower/dead peer
+                    // futures instead of letting one unreachable voter stall
+                    // commits, ReadIndex callers, or the next heartbeat tick.
+                    break;
+                }
             }
         }
     }
@@ -464,25 +727,40 @@ impl ApiState {
             return Err(Status::unavailable("no remote voters are configured"));
         }
 
-        for (peer, channel) in self.peers.iter() {
+        let peers = self.peers.iter().map(|(peer, channel)| {
+            (peer.clone(), channel.clone())
+        }).collect::<Vec<_>>();
+        let mut heartbeats = Vec::with_capacity(peers.len());
+        let mut snapshot_required = false;
+        for (peer, channel) in &peers {
             let heartbeat = {
                 let raft = self.raft.lock()
                     .map_err(|_| Status::internal("Raft mutex poisoned"))?;
                 raft.heartbeat_for(peer)
             };
-            let heartbeat = match heartbeat {
-                Ok(request) => request,
-                Err(orbit_consensus::RaftError::InvalidSnapshot(_)) => {
-                    self.replicate_round().await;
+            match heartbeat {
+                Ok(heartbeat) => heartbeats.push((peer.clone(), channel.clone(), heartbeat)),
+                Err(orbit_consensus::RaftError::InvalidSnapshot(_)) => snapshot_required = true,
+                Err(_) => {}
+            }
+        }
+        if snapshot_required {
+            self.replicate_round().await;
+            heartbeats.clear();
+            for (peer, channel) in &peers {
+                let heartbeat = {
                     let raft = self.raft.lock()
                         .map_err(|_| Status::internal("Raft mutex poisoned"))?;
-                    match raft.heartbeat_for(peer) {
-                        Ok(request) => request,
-                        Err(_) => continue,
-                    }
+                    raft.heartbeat_for(peer)
+                };
+                if let Ok(heartbeat) = heartbeat {
+                    heartbeats.push((peer.clone(), channel.clone(), heartbeat));
                 }
-                Err(_) => continue,
-            };
+            }
+        }
+
+        let mut pending = FuturesUnordered::new();
+        for (peer, channel, heartbeat) in heartbeats {
             let wire = proto::AppendEntriesRequest {
                 term: heartbeat.term,
                 leader_id: heartbeat.leader_id,
@@ -491,8 +769,15 @@ impl ApiState {
                 entries: Vec::new(),
                 leader_commit: heartbeat.leader_commit,
             };
-            let mut client = proto::consensus_client::ConsensusClient::new(channel.clone());
-            let Ok(response) = client.append_entries(Request::new(wire)).await else { continue; };
+            pending.push(async move {
+                let mut client = proto::consensus_client::ConsensusClient::new(channel);
+                let response = client.append_entries(Request::new(wire)).await;
+                (peer, response)
+            });
+        }
+
+        while let Some((peer, response)) = pending.next().await {
+            let Ok(response) = response else { continue; };
             let response = response.into_inner();
             let confirmed = {
                 let mut raft = self.raft.lock()
@@ -504,8 +789,8 @@ impl ApiState {
                     conflict_index: response.conflict_index,
                     conflict_term: response.conflict_term,
                 };
-                let _ = raft.record_append_response(peer, &append);
-                raft.confirm_read_index(peer, context, response.term, response.success)
+                let _ = raft.record_append_response(&peer, &append);
+                raft.confirm_read_index(&peer, context, response.term, response.success)
                     .map_err(|error| Status::unavailable(format!("ReadIndex quorum: {error}")))?
             };
             if let Some(index) = confirmed {
@@ -517,7 +802,6 @@ impl ApiState {
         }
         Err(Status::unavailable("ReadIndex did not receive a same-term majority heartbeat acknowledgement"))
     }
-
 
     async fn persist(&self, mut command: StateCommand) -> Result<FencingToken, Status> {
         let mut payload;
@@ -545,7 +829,11 @@ impl ApiState {
                 StateCommand::Heartbeat(node) => {
                     node.fencing = FencingToken { term: expected_term, index: expected_index };
                 }
-                StateCommand::DeleteDeployment(_) | StateCommand::Observe(_) => {}
+                StateCommand::Observe(event) => {
+                    event.fencing_term = expected_term;
+                    event.fencing_index = expected_index;
+                }
+                StateCommand::DeleteDeployment(_) => {}
             }
             payload = serde_json::to_vec(&command)
                 .map_err(|error| Status::internal(format!("encode state command: {error}")))?;
@@ -644,6 +932,681 @@ impl ApiState {
             .map_err(|_| Status::internal("cluster store mutex poisoned"))?;
         Ok(store.nodes.values().cloned().collect())
     }
+
+    async fn stop_service_network(&self) {
+        let mut runtime = self.network.lock().await;
+        if let Some(task) = runtime.dns_udp.take() {
+            task.abort();
+        }
+        if let Some(task) = runtime.dns_tcp.take() {
+            task.abort();
+        }
+        runtime.dns = ServiceDns::default();
+        runtime.dns_names.clear();
+    }
+
+    async fn sync_service_network(
+        &self,
+        deployments: &[WorkloadRecord],
+        observations: &[proto::AgentEvent],
+        live_nodes: &[NodeRecord],
+    ) {
+        let is_leader = self.raft.lock()
+            .map(|raft| raft.role() == RaftRole::Leader)
+            .unwrap_or(false);
+        if !is_leader { return; }
+
+        let bridge = match NetlinkRoute::open() {
+            Ok(route) => route,
+            Err(_) => return,
+        };
+        if bridge.ensure_bridge("orbit0", Ipv4Addr::new(10, 88, 0, 1), 24).is_err() {
+            return;
+        }
+
+        let mut desired_dns = BTreeMap::<String, Ipv4Addr>::new();
+        let live_node_ids = live_nodes.iter().map(|node| node.node_id.as_str()).collect::<std::collections::BTreeSet<_>>();
+        for deployment in deployments {
+            for event in observations.iter().filter(|event| {
+                (event.deployment_id == deployment.id || event.workload_id == deployment.id)
+                    && event.phase == "running"
+                    && live_node_ids.contains(event.node_id.as_str())
+            }) {
+                let Ok(ip) = event.address.parse::<Ipv4Addr>() else { continue; };
+                desired_dns.entry(deployment.service_name.clone()).or_insert(ip);
+            }
+        }
+
+        let mut runtime = self.network.lock().await;
+        let dns_address = SocketAddr::from((Ipv4Addr::new(10, 88, 0, 1), 53));
+        if runtime.dns_udp.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {
+            let dns = runtime.dns.clone();
+            runtime.dns_udp = Some(tokio::spawn(async move {
+                let _ = dns.serve_udp(dns_address).await;
+            }));
+        }
+        if runtime.dns_tcp.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {
+            let dns = runtime.dns.clone();
+            runtime.dns_tcp = Some(tokio::spawn(async move {
+                let _ = dns.serve_tcp(dns_address).await;
+            }));
+        }
+
+        for (service, address) in &desired_dns {
+            let _ = runtime.dns.register(&format!("{service}.orbit.internal"), *address);
+        }
+        let desired_names = desired_dns.keys().cloned().collect::<std::collections::BTreeSet<_>>();
+        for stale in runtime.dns_names.difference(&desired_names) {
+            let _ = runtime.dns.remove(&format!("{stale}.orbit.internal"));
+        }
+        runtime.dns_names = desired_names;
+
+    }
+
+    async fn reconcile_once(&self) {
+        let _gate = self.reconcile_gate.lock().await;
+        let is_leader = self.raft.lock()
+            .map(|raft| raft.role() == RaftRole::Leader)
+            .unwrap_or(false);
+        if !is_leader {
+            self.stop_service_network().await;
+            return;
+        }
+
+        let (nodes, deployments, observations) = {
+            let Ok(store) = self.store.lock() else { return; };
+            (
+                store.nodes.values().cloned().collect::<Vec<_>>(),
+                store.deployments.values().cloned().collect::<Vec<_>>(),
+                store.observations.values().cloned().collect::<Vec<_>>(),
+            )
+        };
+        let now = unix_time_ms();
+        let live_nodes = nodes.into_iter()
+            .filter(|node| node.healthy && now.saturating_sub(node.last_seen_unix_ms) <= 15_000)
+            .collect::<Vec<_>>();
+        self.sync_service_network(&deployments, &observations, &live_nodes).await;
+        if live_nodes.is_empty() { return; }
+
+        // A node removed from the live set has exceeded its heartbeat lease.
+        // Its Agent's lease monitor is the process fence; the control plane must
+        // also stop advertising its old observations as running, otherwise reads
+        // keep counting replicas on a dead node and recovery can never converge.
+        let live_node_ids = live_nodes.iter()
+            .map(|node| node.node_id.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        for event in observations.iter().filter(|event| {
+            !live_node_ids.contains(event.node_id.as_str())
+                && matches!(event.phase.as_str(), "starting" | "running" | "unhealthy" | "stopping")
+        }) {
+            let attempt = replica_attempt(&event.detail).saturating_add(1).max(1);
+            let mut failed = event.clone();
+            failed.phase = "failed".to_owned();
+            failed.detail = format!(
+                "retry:{now}:{attempt}:node {} heartbeat lease expired; old Agent is fenced",
+                event.node_id
+            );
+            if let Err(error) = self.persist(StateCommand::Observe(ObservedRecord::from(failed))).await {
+                eprintln!(
+                    "orbit-api: could not fence stale observation {} on node {}: {}",
+                    event.workload_id,
+                    event.node_id,
+                    error
+                );
+                return;
+            }
+        }
+
+        let mut capacities = live_nodes.iter().map(|node| NodeCapacity {
+            id: node.node_id.clone(),
+            capacity: ResourceVector {
+                cpu_millis: u64::from(node.cpu_count).saturating_mul(1000).max(1),
+                memory_bytes: node.memory_bytes.max(1),
+                disk_bytes: node.disk_bytes.max(1),
+            },
+            used: ResourceVector::default(),
+            cpu_utilization_millis: node.cpu_used_millis,
+            latency_micros: 0,
+            healthy: true,
+            priority: 0,
+            anti_affinity_keys: std::collections::HashSet::new(),
+        }).collect::<Vec<_>>();
+
+        let deployment_by_id = deployments.iter()
+            .map(|deployment| (deployment.id.as_str(), deployment))
+            .collect::<BTreeMap<_, _>>();
+        let node_by_id = live_nodes.iter()
+            .map(|node| (node.node_id.as_str(), node))
+            .collect::<BTreeMap<_, _>>();
+        let mut existing = BTreeMap::<(String, u32), Vec<proto::AgentEvent>>::new();
+        let mut used_ips = std::collections::HashSet::<Ipv4Addr>::new();
+
+        for event in &observations {
+            let deployment_id = if event.deployment_id.is_empty() {
+                event.workload_id.split("-r").next().unwrap_or(&event.workload_id)
+            } else {
+                &event.deployment_id
+            };
+            existing.entry((deployment_id.to_owned(), event.replica_index))
+                .or_default()
+                .push(event.clone());
+            if matches!(event.phase.as_str(), "starting" | "running" | "unhealthy" | "stopping" | "failed")
+                && let Ok(address) = event.address.parse::<Ipv4Addr>()
+            {
+                used_ips.insert(address);
+            }
+            if matches!(event.phase.as_str(), "starting" | "running" | "unhealthy")
+                && let Some(deployment) = deployment_by_id.get(deployment_id)
+                && let Some(capacity) = capacities.iter_mut().find(|capacity| capacity.id == event.node_id)
+            {
+                capacity.used = capacity.used.saturating_add(ResourceVector {
+                    cpu_millis: deployment.cpu_millis,
+                    memory_bytes: deployment.memory_bytes,
+                    disk_bytes: deployment.disk_bytes,
+                });
+            }
+        }
+
+        // Delete or scale down replicas that are no longer part of desired state.
+        for event in existing.values().flatten() {
+            let desired = deployment_by_id.get(event.deployment_id.as_str())
+                .is_some_and(|deployment| event.replica_index < deployment.replicas);
+            if desired || event.phase == "stopped" || event.phase == "stopping" {
+                continue;
+            }
+            let Some(node) = live_nodes.iter().find(|node| node.node_id == event.node_id) else {
+                continue; // The node's own expiring lease will kill its stale workloads.
+            };
+            let mut stopping = event.clone();
+            stopping.phase = "stopping".to_owned();
+            stopping.detail = format!("stopping:{now}");
+            let token = match self.persist(StateCommand::Observe(ObservedRecord::from(stopping.clone()))).await {
+                Ok(token) => token,
+                Err(_) => return,
+            };
+            let stop = proto::ControlCommand {
+                command_id: format!("stop-{}-{}-{}", event.workload_id, event.replica_index, token.index),
+                workload_id: event.workload_id.clone(),
+                action: "stop".to_owned(),
+                fencing_term: token.term,
+                fencing_index: token.index,
+                payload: Vec::new(),
+                deployment_id: event.deployment_id.clone(),
+                replica_index: event.replica_index,
+                service_name: String::new(),
+                container_port: 0,
+                host_port: 0,
+            };
+            let phase = match send_agent_command(&node.address, stop).await {
+                Ok(result) if result.success => "stopped",
+                _ => "failed",
+            };
+            stopping.phase = phase.to_owned();
+            stopping.fencing_term = token.term;
+            stopping.fencing_index = token.index;
+            stopping.detail = if phase == "stopped" { "scaled down by desired state".to_owned() } else { "stop command failed; node lease remains the final fence".to_owned() };
+            let _ = self.persist(StateCommand::Observe(ObservedRecord::from(stopping))).await;
+        }
+
+        for deployment in &deployments {
+            for replica_index in 0..deployment.replicas {
+                let replica_key = (deployment.id.clone(), replica_index);
+                let fingerprint = format!(
+                    "image={} command={} cpu={} memory={} disk={} port={}",
+                    deployment.image,
+                    deployment.command.join(" "),
+                    deployment.cpu_millis,
+                    deployment.memory_bytes,
+                    deployment.disk_bytes,
+                    deployment.container_port
+                );
+                let workload_id = replica_workload_id(deployment, replica_index, &fingerprint);
+                let generations = existing.get(&replica_key).cloned().unwrap_or_default();
+
+                let mut healthy_generation = None;
+                for event in generations.iter().filter(|event| event.workload_id == workload_id && event.phase == "running") {
+                    let Some(node) = node_by_id.get(event.node_id.as_str()) else { continue; };
+                    let Ok(mut client) = connect_agent(&node.address).await else { continue; };
+                    let Ok(inspection) = client.inspect_workload(Request::new(proto::InspectWorkloadRequest {
+                        workload_id: workload_id.clone(),
+                    })).await else { continue; };
+                    if inspection.into_inner().state == "running"
+                        && let Ok(ip) = event.address.parse::<Ipv4Addr>()
+                        && probe_http(SocketAddr::from((ip, deployment.container_port as u16))).await
+                    {
+                        healthy_generation = Some(event.clone());
+                        break;
+                    }
+                }
+
+                if let Some(healthy) = healthy_generation {
+                    // A replacement is now healthy. Retire old generations only
+                    // after it passed process inspection and the HTTP probe.
+                    let mut old_generations_stopped = true;
+                    for old in generations.iter().filter(|event| {
+                        event.workload_id != healthy.workload_id && is_active_replica_phase(&event.phase)
+                    }) {
+                        let mut stopping = old.clone();
+                        stopping.phase = "stopping".to_owned();
+                        stopping.detail = format!("rollout-stop:{now}");
+                        let token = match self.persist(StateCommand::Observe(ObservedRecord::from(stopping.clone()))).await {
+                            Ok(token) => token,
+                            Err(_) => return,
+                        };
+                        let stopped = if let Some(old_node) = node_by_id.get(old.node_id.as_str()) {
+                            let command = proto::ControlCommand {
+                                command_id: format!("rollout-stop-{}-{}", old.workload_id, token.index),
+                                workload_id: old.workload_id.clone(),
+                                action: "stop".to_owned(),
+                                fencing_term: token.term,
+                                fencing_index: token.index,
+                                payload: Vec::new(),
+                                deployment_id: deployment.id.clone(),
+                                replica_index,
+                                service_name: String::new(),
+                                container_port: 0,
+                                host_port: 0,
+                            };
+                            send_agent_command(&old_node.address, command).await
+                                .is_ok_and(|result| result.success)
+                        } else {
+                            // Node lease expiry is the final fencing boundary for
+                            // a dead Agent; no stale process can survive its parent.
+                            true
+                        };
+                        old_generations_stopped &= stopped;
+                        stopping.phase = if stopped { "stopped" } else { "failed" }.to_owned();
+                        stopping.fencing_term = token.term;
+                        stopping.fencing_index = token.index;
+                        stopping.detail = if stopped {
+                            "retired after healthy surge replacement".to_owned()
+                        } else {
+                            format!("retry:{now}:old generation stop failed")
+                        };
+                        let _ = self.persist(StateCommand::Observe(ObservedRecord::from(stopping))).await;
+                    }
+
+                    // Transfer the requested host port after the old generation is
+                    // stopped; this prevents bind conflicts during the surge phase.
+                    if deployment.host_port != 0 && replica_index == 0 && old_generations_stopped {
+                        let Some(node) = node_by_id.get(healthy.node_id.as_str()) else { continue; };
+                        let payload = serde_json::to_vec(&StartWorkload {
+                                image: deployment.image.clone(),
+                                command: deployment.command.clone(),
+                                cpu_millis: deployment.cpu_millis,
+                                memory_bytes: deployment.memory_bytes,
+                                pids_max: default_pids(),
+                                network_ip: Some(healthy.address.clone()),
+                            }).unwrap_or_default();
+                        let token = self.current_fence().unwrap_or(FencingToken {
+                            term: healthy.fencing_term,
+                            index: healthy.fencing_index,
+                        });
+                        let command = proto::ControlCommand {
+                            command_id: format!("forward-{}-{}", healthy.workload_id, token.index),
+                            workload_id: healthy.workload_id.clone(),
+                            action: "forward".to_owned(),
+                            fencing_term: token.term,
+                            fencing_index: token.index,
+                            payload,
+                            deployment_id: deployment.id.clone(),
+                            replica_index,
+                            service_name: deployment.service_name.clone(),
+                            container_port: deployment.container_port,
+                            host_port: deployment.host_port,
+                        };
+                        let _ = send_agent_command(&node.address, command).await;
+                    }
+                    continue;
+                }
+
+                let current_events = generations.iter()
+                    .filter(|event| event.workload_id == workload_id)
+                    .collect::<Vec<_>>();
+                if current_events.iter().any(|event| {
+                    event.phase == "starting"
+                        && node_by_id.contains_key(event.node_id.as_str())
+                        && event.detail.strip_prefix("starting:")
+                            .and_then(|value| value.split(':').next())
+                            .and_then(|value| value.parse::<u64>().ok())
+                            .is_some_and(|stamp| now.saturating_sub(stamp) < REPLICA_STARTING_GRACE_MS)
+                }) {
+                    // Image pulls and unpacking run in the Agent's orbit CLI child.
+                    // Keep this grace period longer than the readiness deadline so
+                    // a new leader cannot duplicate a valid, still-starting pull.
+                    // After the grace expires, it fences/stops the prior attempt
+                    // and retries instead of freezing for several minutes.
+                    return;
+                }
+                if current_events.iter().any(|event| {
+                    matches!(event.phase.as_str(), "failed" | "unhealthy")
+                        && event.detail.strip_prefix("retry:")
+                            .and_then(|value| value.split(':').next())
+                            .and_then(|value| value.parse::<u64>().ok())
+                            .is_some_and(|stamp| now.saturating_sub(stamp) < retry_delay_ms(replica_attempt(&event.detail)))
+                }) {
+                    return;
+                }
+
+                let older_active = generations.iter().any(|event| {
+                    is_active_replica_phase(&event.phase) && event.workload_id != workload_id
+                });
+                if older_active && deployment.max_surge == 0 {
+                    if deployment.max_unavailable == 0 {
+                        return;
+                    }
+                    let Some(old) = generations.iter().find(|event| {
+                        is_active_replica_phase(&event.phase) && event.workload_id != workload_id
+                    }) else { return; };
+                    let mut stopping = old.clone();
+                    stopping.phase = "stopping".to_owned();
+                    stopping.detail = format!("rollout-unavailable:{now}");
+                    let token = match self.persist(StateCommand::Observe(ObservedRecord::from(stopping.clone()))).await {
+                        Ok(token) => token,
+                        Err(_) => return,
+                    };
+                    let stopped = if let Some(old_node) = node_by_id.get(old.node_id.as_str()) {
+                        let stop = proto::ControlCommand {
+                            command_id: format!("unavailable-stop-{}-{}", old.workload_id, token.index),
+                            workload_id: old.workload_id.clone(),
+                            action: "stop".to_owned(),
+                            fencing_term: token.term,
+                            fencing_index: token.index,
+                            payload: Vec::new(),
+                            deployment_id: deployment.id.clone(),
+                            replica_index,
+                            service_name: String::new(),
+                            container_port: 0,
+                            host_port: 0,
+                        };
+                        send_agent_command(&old_node.address, stop).await.is_ok_and(|result| result.success)
+                    } else { true };
+                    stopping.phase = if stopped { "stopped" } else { "failed" }.to_owned();
+                    stopping.fencing_term = token.term;
+                    stopping.fencing_index = token.index;
+                    stopping.detail = format!("retry:{now}:max_surge=0 rollout step");
+                    let _ = self.persist(StateCommand::Observe(ObservedRecord::from(stopping))).await;
+                    return;
+                }
+
+                let request = Workload {
+                    resources: ResourceVector {
+                        cpu_millis: deployment.cpu_millis,
+                        memory_bytes: deployment.memory_bytes,
+                        disk_bytes: deployment.disk_bytes,
+                    },
+                    anti_affinity_key: Some(format!("{}-r{}", deployment.id, replica_index)),
+                    priority: 0,
+                };
+                let placement = match choose_node(&request, &capacities, Strategy::Spread) {
+                    Ok(placement) => placement,
+                    Err(_) if older_active && deployment.max_unavailable > 0 => {
+                        let Some(old) = generations.iter().find(|event| {
+                            is_active_replica_phase(&event.phase) && event.workload_id != workload_id
+                        }) else { return; };
+                        let mut stopping = old.clone();
+                        stopping.phase = "stopping".to_owned();
+                        stopping.detail = format!("rollout-capacity:{now}");
+                        let token = match self.persist(StateCommand::Observe(ObservedRecord::from(stopping.clone()))).await {
+                            Ok(token) => token,
+                            Err(_) => return,
+                        };
+                        let stopped = if let Some(old_node) = node_by_id.get(old.node_id.as_str()) {
+                            let stop = proto::ControlCommand {
+                                command_id: format!("capacity-stop-{}-{}", old.workload_id, token.index),
+                                workload_id: old.workload_id.clone(),
+                                action: "stop".to_owned(),
+                                fencing_term: token.term,
+                                fencing_index: token.index,
+                                payload: Vec::new(),
+                                deployment_id: deployment.id.clone(),
+                                replica_index,
+                                service_name: String::new(),
+                                container_port: 0,
+                                host_port: 0,
+                            };
+                            send_agent_command(&old_node.address, stop).await.is_ok_and(|result| result.success)
+                        } else { true };
+                        stopping.phase = if stopped { "stopped" } else { "failed" }.to_owned();
+                        stopping.fencing_term = token.term;
+                        stopping.fencing_index = token.index;
+                        stopping.detail = format!("retry:{now}:1:released capacity for rollout");
+                        let _ = self.persist(StateCommand::Observe(ObservedRecord::from(stopping))).await;
+                        return;
+                    }
+                    Err(_) => return,
+                };
+                let Some(node) = live_nodes.iter().find(|node| node.node_id == placement.node_id) else { continue; };
+                if let Some(capacity) = capacities.iter_mut().find(|capacity| capacity.id == placement.node_id) {
+                    capacity.used = capacity.used.saturating_add(request.resources);
+                }
+                let Some(ip) = allocate_replica_ip(&mut used_ips) else { return; };
+                let initial_host_port = if older_active || replica_index != 0 { 0 } else { deployment.host_port };
+                let attempt = current_events.iter()
+                    .map(|event| replica_attempt(&event.detail))
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+
+                // A failed or unhealthy attempt may still own a process or the
+                // singleton host-port forwarder on a previous node. Stop that
+                // placement before moving the retry to another Agent.
+                for old in current_events.iter().filter(|event| {
+                    event.node_id.as_str() != node.node_id.as_str()
+                        && matches!(event.phase.as_str(), "starting" | "running" | "unhealthy" | "failed" | "stopping")
+                }) {
+                    let Some(old_node) = node_by_id.get(old.node_id.as_str()) else {
+                        // A node absent from the live set has lost its Agent; its
+                        // lease monitor / parent-death fence owns process cleanup.
+                        continue;
+                    };
+                    let mut stopping = (*old).clone();
+                    stopping.phase = "stopping".to_owned();
+                    stopping.detail = format!("retry-cleanup:{now}");
+                    let stop_token = match self.persist(StateCommand::Observe(ObservedRecord::from(stopping.clone()))).await {
+                        Ok(token) => token,
+                        Err(_) => return,
+                    };
+                    let stop = proto::ControlCommand {
+                        command_id: format!("retry-stop-{}-{}", old.workload_id, stop_token.index),
+                        workload_id: old.workload_id.clone(),
+                        action: "stop".to_owned(),
+                        fencing_term: stop_token.term,
+                        fencing_index: stop_token.index,
+                        payload: Vec::new(),
+                        deployment_id: deployment.id.clone(),
+                        replica_index,
+                        service_name: String::new(),
+                        container_port: 0,
+                        host_port: 0,
+                    };
+                    let (stopped, cleanup_detail) = match send_agent_command(&old_node.address, stop).await {
+                        Ok(result) if result.success => (true, "previous placement stopped before retry".to_owned()),
+                        Ok(result) => (false, format!("previous placement stop rejected: {}", result.detail)),
+                        Err(error) => (false, format!("previous placement stop failed: {error}")),
+                    };
+                    stopping.phase = if stopped { "stopped" } else { "failed" }.to_owned();
+                    stopping.fencing_term = stop_token.term;
+                    stopping.fencing_index = stop_token.index;
+                    stopping.detail = if stopped {
+                        format!("retry-cleanup:{now}:{cleanup_detail}")
+                    } else {
+                        format!("retry:{now}:{attempt}:{cleanup_detail}")
+                    };
+                    let _ = self.persist(StateCommand::Observe(ObservedRecord::from(stopping))).await;
+                    if !stopped {
+                        return;
+                    }
+                }
+
+                let starting = proto::AgentEvent {
+                    node_id: node.node_id.clone(),
+                    workload_id: workload_id.clone(),
+                    phase: "starting".to_owned(),
+                    fencing_term: 0,
+                    fencing_index: 0,
+                    detail: format!("starting:{now}:{attempt}"),
+                    deployment_id: deployment.id.clone(),
+                    replica_index,
+                    address: ip.to_string(),
+                };
+                let token = match self.persist(StateCommand::Observe(ObservedRecord::from(starting.clone()))).await {
+                    Ok(token) => token,
+                    Err(_) => return,
+                };
+                let payload = match serde_json::to_vec(&StartWorkload {
+                    image: deployment.image.clone(),
+                    command: deployment.command.clone(),
+                    cpu_millis: deployment.cpu_millis,
+                    memory_bytes: deployment.memory_bytes,
+                    pids_max: default_pids(),
+                    network_ip: Some(ip.to_string()),
+                }) {
+                    Ok(payload) => payload,
+                    Err(_) => continue,
+                };
+                let command = proto::ControlCommand {
+                    command_id: format!("start-{}-{}-{}", deployment.id, replica_index, token.index),
+                    workload_id: workload_id.clone(),
+                    action: "start".to_owned(),
+                    fencing_term: token.term,
+                    fencing_index: token.index,
+                    payload,
+                    deployment_id: deployment.id.clone(),
+                    replica_index,
+                    service_name: deployment.service_name.clone(),
+                    container_port: deployment.container_port,
+                    host_port: initial_host_port,
+                };
+                let (mut agent, result) = match tokio::time::timeout(
+                    Duration::from_secs(3),
+                    connect_agent(&node.address),
+                ).await {
+                    Ok(Ok(mut client)) => {
+                        let result = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            client.execute(Request::new(command)),
+                        ).await
+                            .map_err(|_| Status::deadline_exceeded("node Agent execute RPC exceeded 10 seconds"))
+                            .and_then(|result| result);
+                        (Some(client), result)
+                    }
+                    Ok(Err(error)) => (None, Err(error)),
+                    Err(_) => (None, Err(Status::deadline_exceeded("connection to node Agent exceeded 3 seconds"))),
+                };
+                let mut completed = starting;
+                completed.fencing_term = token.term;
+                completed.fencing_index = token.index;
+                match result {
+                    Ok(response) if response.get_ref().success => {
+                        // Image pulls and unpacking happen inside the Agent's orbit
+                        // CLI child before the application starts. A 15-second window
+                        // can repeatedly kill a valid cold start while registry layers
+                        // are still downloading. One absolute deadline bounds the whole
+                        // phase without multiplying the per-RPC timeout on every retry.
+                        let readiness_deadline = tokio::time::Instant::now() + REPLICA_READINESS_TIMEOUT;
+                        let mut healthy = false;
+                        if let Some(client) = agent.as_mut() {
+                            while tokio::time::Instant::now() < readiness_deadline {
+                                let inspection = tokio::time::timeout_at(
+                                    readiness_deadline,
+                                    client.inspect_workload(Request::new(proto::InspectWorkloadRequest {
+                                        workload_id: workload_id.clone(),
+                                    })),
+                                ).await;
+                                if let Ok(Ok(inspection)) = inspection
+                                    && inspection.into_inner().state == "running"
+                                    && tokio::time::timeout_at(
+                                        readiness_deadline,
+                                        probe_http(SocketAddr::from((ip, deployment.container_port as u16))),
+                                    ).await.is_ok_and(|healthy| healthy)
+                                {
+                                    healthy = true;
+                                    break;
+                                }
+                                if tokio::time::Instant::now() < readiness_deadline {
+                                    tokio::time::sleep(Duration::from_millis(250)).await;
+                                }
+                            }
+                        }
+                        completed.phase = if healthy { "running" } else { "unhealthy" }.to_owned();
+                        completed.detail = if healthy {
+                            fingerprint.clone()
+                        } else {
+                            format!("retry:{now}:{attempt}:HTTP health probe did not become healthy within {} seconds", REPLICA_READINESS_TIMEOUT.as_secs())
+                        };
+                    }
+                    Ok(response) => {
+                        completed.phase = "failed".to_owned();
+                        completed.detail = format!("retry:{now}:{attempt}:{}", response.into_inner().detail);
+                    }
+                    Err(error) => {
+                        completed.phase = "failed".to_owned();
+                        completed.detail = format!("retry:{now}:{attempt}:{error}");
+                    }
+                }
+                let healthy = completed.phase == "running";
+                if let Err(error) = self.persist(StateCommand::Observe(ObservedRecord::from(completed))).await {
+                    eprintln!(
+                        "orbit-api: could not commit readiness result for deployment {} replica {}: {}",
+                        deployment.id,
+                        replica_index,
+                        error
+                    );
+                    return;
+                }
+                if !healthy || older_active {
+                    // Break after one surge replacement; the next reconcile will
+                    // health-check it and retire its previous generation.
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn connect_agent(
+    address: &str,
+) -> Result<proto::agent_client::AgentClient<Channel>, Status> {
+    let endpoint = Endpoint::from_shared(address.to_owned())
+        .map_err(|error| Status::invalid_argument(format!("invalid node agent endpoint {address}: {error}")))?
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(10));
+    let channel = endpoint.connect().await
+        .map_err(|error| Status::unavailable(format!("connect to node agent {address}: {error}")))?;
+    Ok(proto::agent_client::AgentClient::new(channel))
+}
+
+async fn send_agent_command(
+    address: &str,
+    command: proto::ControlCommand,
+) -> Result<proto::CommandResult, Status> {
+    let mut client = connect_agent(address).await?;
+    Ok(client.execute(Request::new(command)).await?.into_inner())
+}
+
+async fn probe_http(address: SocketAddr) -> bool {
+    let probe = async {
+        let mut stream = TcpStream::connect(address).await?;
+        stream.write_all(b"GET / HTTP/1.0\r\nHost: orbit.internal\r\nConnection: close\r\n\r\n").await?;
+        let mut response = [0_u8; 128];
+        let length = stream.read(&mut response).await?;
+        Ok::<bool, std::io::Error>(
+            response[..length].starts_with(b"HTTP/1.1 2")
+                || response[..length].starts_with(b"HTTP/1.0 2")
+                || response[..length].starts_with(b"HTTP/1.1 3")
+                || response[..length].starts_with(b"HTTP/1.0 3")
+        )
+    };
+    tokio::time::timeout(Duration::from_secs(2), probe)
+        .await
+        .is_ok_and(|result| result.unwrap_or(false))
+}
+
+fn allocate_replica_ip(used: &mut std::collections::HashSet<Ipv4Addr>) -> Option<Ipv4Addr> {
+    (2_u8..=254)
+        .map(|last| Ipv4Addr::new(10, 88, 0, last))
+        .find(|address| used.insert(*address))
 }
 
 async fn renew_agent_lease(
@@ -923,6 +1886,30 @@ impl proto::control_plane_server::ControlPlane for ControlPlaneRpc {
         }))
     }
 
+    async fn list_replicas(
+        &self,
+        request: Request<proto::ListReplicasRequest>,
+    ) -> Result<Response<proto::ReplicaList>, Status> {
+        let request = request.into_inner();
+        if !request.deployment_id.is_empty() {
+            validate_name(&request.deployment_id, "deployment ID")?;
+        }
+        let revision = self.state.read_index(0).await?;
+        let store = self.state.store.lock()
+            .map_err(|_| Status::internal("cluster store mutex poisoned"))?;
+        let replicas = if request.deployment_id.is_empty() {
+            store.observations.keys()
+                .filter_map(|key| key.split_once(':').map(|(deployment, _)| deployment.to_owned()))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .flat_map(|deployment| store.replica_statuses(&deployment))
+                .collect()
+        } else {
+            store.replica_statuses(&request.deployment_id)
+        };
+        Ok(Response::new(proto::ReplicaList { revision, replicas }))
+    }
+
     async fn watch_desired_state(
         &self,
         request: Request<proto::AgentStreamRequest>,
@@ -996,6 +1983,7 @@ impl proto::control_plane_server::ControlPlane for ControlPlaneRpc {
                         cpu_millis: workload.cpu_millis,
                         memory_bytes: workload.memory_bytes,
                         pids_max: default_pids(),
+                        network_ip: None,
                     }) {
                         Ok(payload) => payload,
                         Err(_) => continue,
@@ -1007,6 +1995,11 @@ impl proto::control_plane_server::ControlPlane for ControlPlaneRpc {
                         fencing_term: committed.term,
                         fencing_index: committed.index,
                         payload,
+                        deployment_id: event.deployment_id,
+                        replica_index: event.replica_index,
+                        service_name: String::new(),
+                        container_port: 0,
+                        host_port: 0,
                     };
                     if sender.send(Ok(command)).await.is_err() { break; }
                 }
@@ -1133,6 +2126,8 @@ struct StartWorkload {
     memory_bytes: u64,
     #[serde(default = "default_pids")]
     pids_max: u64,
+    #[serde(default)]
+    network_ip: Option<String>,
 }
 
 fn default_command() -> Vec<String> { vec!["/bin/sh".to_owned()] }
@@ -1152,6 +2147,7 @@ pub struct AgentRpc {
     node_id: String,
     store: Arc<Mutex<NodeStore>>,
     children: Arc<AsyncMutex<BTreeMap<String, Child>>>,
+    tcp_forwarders: Arc<AsyncMutex<BTreeMap<String, tokio::task::JoinHandle<()>>>>,
     command_gate: Arc<AsyncMutex<()>>,
     lease: Arc<AsyncMutex<AgentLeaseState>>,
     logs: broadcast::Sender<proto::LogEntry>,
@@ -1169,6 +2165,7 @@ impl AgentRpc {
             node_id: std::env::var("ORBIT_NODE_ID").unwrap_or_else(|_| "orbit-agent".to_owned()),
             store: Arc::new(Mutex::new(store)),
             children: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            tcp_forwarders: Arc::new(AsyncMutex::new(BTreeMap::new())),
             command_gate: Arc::new(AsyncMutex::new(())),
             lease: Arc::new(AsyncMutex::new(AgentLeaseState::default())),
             logs,
@@ -1183,10 +2180,15 @@ impl AgentRpc {
             let _ = child.wait().await;
         }
         children.clear();
+        let mut forwarders = self.tcp_forwarders.lock().await;
+        for (_, task) in std::mem::take(&mut *forwarders) {
+            task.abort();
+        }
     }
 
     pub fn start_lease_monitor(&self) {
         let children = self.children.clone();
+        let tcp_forwarders = self.tcp_forwarders.clone();
         let lease = self.lease.clone();
         let command_gate = self.command_gate.clone();
         tokio::spawn(async move {
@@ -1211,6 +2213,10 @@ impl AgentRpc {
                         let _ = child.wait().await;
                     }
                     active.clear();
+                    let mut forwarders = tcp_forwarders.lock().await;
+                    for (_, task) in std::mem::take(&mut *forwarders) {
+                        task.abort();
+                    }
                 }
             }
         });
@@ -1270,6 +2276,36 @@ impl AgentRpc {
             child.kill().await.map_err(|error| Status::internal(format!("kill workload: {error}")))?;
             let _ = child.wait().await;
         }
+        if let Some(task) = self.tcp_forwarders.lock().await.remove(workload_id) {
+            task.abort();
+        }
+        Ok(())
+    }
+
+    async fn start_tcp_forwarder(
+        &self,
+        workload_id: &str,
+        host_port: u16,
+        target: SocketAddr,
+    ) -> Result<(), Status> {
+        if self.tcp_forwarders.lock().await.contains_key(workload_id) {
+            return Ok(());
+        }
+        let listener = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, host_port))).await
+            .map_err(|error| Status::unavailable(format!("bind host port {host_port}: {error}")))?;
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut incoming, _)) = listener.accept().await else { break; };
+                tokio::spawn(async move {
+                    if let Ok(mut outgoing) = TcpStream::connect(target).await {
+                        let _ = tokio::io::copy_bidirectional(&mut incoming, &mut outgoing).await;
+                    }
+                });
+            }
+        });
+        if let Some(previous) = self.tcp_forwarders.lock().await.insert(workload_id.to_owned(), task) {
+            previous.abort();
+        }
         Ok(())
     }
 
@@ -1279,14 +2315,40 @@ impl AgentRpc {
             return Err(Status::invalid_argument("command and resource limits must be positive"));
         }
         self.terminate(workload_id).await?;
-        let mut child = TokioCommand::new(&self.orbit_binary)
+        let mut command = TokioCommand::new(&self.orbit_binary);
+        command
             .arg("run")
             .arg("--cpu")
             .arg(format!("{}.{:03}", specification.cpu_millis / 1000, specification.cpu_millis % 1000))
             .arg("--memory")
             .arg(specification.memory_bytes.to_string())
             .arg("--pids")
-            .arg(specification.pids_max.to_string())
+            .arg(specification.pids_max.to_string());
+        if let Some(address) = &specification.network_ip {
+            address.parse::<Ipv4Addr>()
+                .map_err(|error| Status::invalid_argument(format!("invalid replica IPv4 address: {error}")))?;
+            command
+                .arg("--network-ip").arg(address)
+                .arg("--network-bridge").arg("orbit0")
+                .arg("--network-gateway").arg("10.88.0.1")
+                .arg("--network-prefix").arg("24");
+        }
+        // The Agent is the workload supervisor. If it dies abruptly, kill its
+        // direct orbit-run child; runtime applies parent-death signalling to PID 1.
+        use std::os::unix::process::CommandExt;
+        // SAFETY: pre_exec performs only async-signal-safe libc calls before exec.
+        unsafe {
+            command.as_std_mut().pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() == 1 {
+                    return Err(std::io::Error::from_raw_os_error(libc::ECHILD));
+                }
+                Ok(())
+            });
+        }
+        let mut child = command
             .arg(&specification.image)
             .arg("--")
             .args(&specification.command)
@@ -1323,6 +2385,9 @@ where
         let mut lines = BufReader::new(reader).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             let timestamp = unix_time_ms();
+            if stream_name == "stderr" {
+                eprintln!("orbit-agent: workload {workload_id}: {line}");
+            }
             let line = format!("[{stream_name}] {line}").into_bytes();
             let _ = logs.send(proto::LogEntry {
                 term: 0,
@@ -1369,6 +2434,10 @@ impl proto::agent_server::Agent for AgentRpc {
                     .map_err(|error| Status::invalid_argument(format!("invalid workload payload: {error}")))?,
             ),
             "stop" | "kill" => None,
+            "forward" => Some(
+                serde_json::from_slice::<StartWorkload>(&command.payload)
+                    .map_err(|error| Status::invalid_argument(format!("invalid forward payload: {error}")))?,
+            ),
             action => return Err(Status::invalid_argument(format!("unsupported container action: {action}"))),
         };
 
@@ -1388,8 +2457,13 @@ impl proto::agent_server::Agent for AgentRpc {
         }
         let current_lease = lease_fence
             .ok_or_else(|| Status::failed_precondition("agent has no active control-plane lease"))?;
-        if token < current_lease {
-            return Err(Status::failed_precondition("command carries a stale control-plane fencing epoch"));
+        // The lease fences controller terms, not every same-term log index.
+        // A heartbeat can commit after a valid workload command but reach this
+        // Agent first. Same-term command ordering is enforced by the per-workload
+        // durable fence below; rejecting a lower index here would drop a command
+        // that was already committed by the current leader.
+        if token.term < current_lease.term {
+            return Err(Status::failed_precondition("command carries a stale control-plane term"));
         }
 
         if token.term > current_lease.term {
@@ -1411,7 +2485,7 @@ impl proto::agent_server::Agent for AgentRpc {
             lease.fencing = Some(token);
             lease.expires_at = expiry;
             lease.fenced = false;
-        } else if token > current_lease {
+        } else if token.index > current_lease.index {
             self.lease.lock().await.fencing = Some(token);
         }
 
@@ -1422,9 +2496,10 @@ impl proto::agent_server::Agent for AgentRpc {
         if existing.is_some_and(|current| token <= current) {
             return Err(Status::failed_precondition("workload command carries a stale or duplicate fence"));
         }
-        if existing.is_some() {
+        if existing.is_some() && command.action != "forward" {
             // Terminate the previous generation before persisting the replacement
-            // token, so no stale process can outlive its fencing lock.
+            // token, so no stale process can outlive its fencing lock. A forward
+            // command advances the fence without replacing the healthy process.
             self.terminate(&command.workload_id).await?;
         }
         self.store.lock()
@@ -1434,11 +2509,48 @@ impl proto::agent_server::Agent for AgentRpc {
 
         let result = match command.action.as_str() {
             "start" | "run" | "restart" => {
-                self.start(&command.workload_id, start_specification.expect("validated start payload")).await
+                self.start(&command.workload_id, start_specification.clone().expect("validated start payload")).await
             }
             "stop" | "kill" => self.terminate(&command.workload_id).await,
+            "forward" => {
+                let specification = start_specification.as_ref().expect("validated forward payload");
+                let address = specification.network_ip.as_deref()
+                    .ok_or_else(|| Status::failed_precondition("forwarding requires a container IP"))?
+                    .parse::<Ipv4Addr>()
+                    .map_err(|error| Status::invalid_argument(format!("invalid container IP: {error}")))?;
+                let port = u16::try_from(command.host_port)
+                    .map_err(|_| Status::invalid_argument("host port is outside 1..65535"))?;
+                let target_port = u16::try_from(command.container_port)
+                    .map_err(|_| Status::invalid_argument("container port is outside 1..65535"))?;
+                self.start_tcp_forwarder(
+                    &command.workload_id,
+                    port,
+                    SocketAddr::from((address, target_port)),
+                ).await
+            }
             _ => unreachable!("action was validated above"),
         };
+        if result.is_ok()
+            && matches!(command.action.as_str(), "start" | "run" | "restart")
+            && command.host_port != 0
+        {
+            let Some(specification) = start_specification.as_ref() else {
+                return Err(Status::invalid_argument("host forwarding requires a start workload payload"));
+            };
+            let address = specification.network_ip.as_deref()
+                .ok_or_else(|| Status::failed_precondition("host forwarding requires a configured container IP"))?
+                .parse::<Ipv4Addr>()
+                .map_err(|error| Status::invalid_argument(format!("invalid container IP: {error}")))?;
+            let port = u16::try_from(command.host_port)
+                .map_err(|_| Status::invalid_argument("host port is outside 1..65535"))?;
+            let target_port = u16::try_from(command.container_port)
+                .map_err(|_| Status::invalid_argument("container port is outside 1..65535"))?;
+            self.start_tcp_forwarder(
+                &command.workload_id,
+                port,
+                SocketAddr::from((address, target_port)),
+            ).await?;
+        }
         match result {
             Ok(()) => Ok(Response::new(proto::CommandResult {
                 command_id: command.command_id,
@@ -1450,6 +2562,43 @@ impl proto::agent_server::Agent for AgentRpc {
                 success: false,
                 detail: error.to_string(),
             })),
+        }
+    }
+
+    async fn inspect_workload(
+        &self,
+        request: Request<proto::InspectWorkloadRequest>,
+    ) -> Result<Response<proto::WorkloadInspection>, Status> {
+        let workload_id = request.into_inner().workload_id;
+        validate_name(&workload_id, "workload ID")?;
+        let mut children = self.children.lock().await;
+        let Some(child) = children.get_mut(&workload_id) else {
+            return Ok(Response::new(proto::WorkloadInspection {
+                workload_id,
+                state: "stopped".to_owned(),
+                pid: 0,
+                exit_code: 0,
+            }));
+        };
+        let pid = child.id().and_then(|value| i32::try_from(value).ok()).unwrap_or(0);
+        match child.try_wait() {
+            Ok(None) => Ok(Response::new(proto::WorkloadInspection {
+                workload_id,
+                state: "running".to_owned(),
+                pid,
+                exit_code: 0,
+            })),
+            Ok(Some(status)) => {
+                let exit_code = status.code().unwrap_or(-1);
+                children.remove(&workload_id);
+                Ok(Response::new(proto::WorkloadInspection {
+                    workload_id,
+                    state: "exited".to_owned(),
+                    pid,
+                    exit_code,
+                }))
+            }
+            Err(error) => Err(Status::internal(format!("inspect workload process: {error}"))),
         }
     }
 
@@ -1625,11 +2774,15 @@ mod agent_lease_tests {
     async fn higher_workload_fence_reaps_old_process_before_accepting_command() {
         let database = temporary_state("workload-fence");
         let agent = AgentRpc::open(&database).expect("open agent");
+        // The latest heartbeat can have a higher log index than a command
+        // already committed by the same Raft term. The lease protects the term;
+        // the per-workload fence protects command order.
+        let lease = FencingToken { term: 3, index: 30 };
         let initial = FencingToken { term: 3, index: 20 };
         agent.apply_lease_renewal(proto::AgentLeaseRenewal {
             node_id: agent.node_id.clone(),
-            fencing_term: initial.term,
-            fencing_index: initial.index,
+            fencing_term: lease.term,
+            fencing_index: lease.index,
             lease_duration_ms: 15_000,
         }).await.expect("initial lease");
         agent.store.lock().expect("agent store lock")
@@ -1644,6 +2797,11 @@ mod agent_lease_tests {
             fencing_term: 3,
             fencing_index: 21,
             payload: Vec::new(),
+            deployment_id: "api".to_owned(),
+            replica_index: 0,
+            service_name: String::new(),
+            container_port: 0,
+            host_port: 0,
         };
         let result = <AgentRpc as proto::agent_server::Agent>::execute(
             &agent,
@@ -1663,6 +2821,11 @@ mod agent_lease_tests {
             fencing_term: 3,
             fencing_index: 20,
             payload: Vec::new(),
+            deployment_id: "api".to_owned(),
+            replica_index: 0,
+            service_name: String::new(),
+            container_port: 0,
+            host_port: 0,
         };
         let rejected = <AgentRpc as proto::agent_server::Agent>::execute(
             &agent,
