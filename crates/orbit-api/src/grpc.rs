@@ -985,7 +985,7 @@ impl ApiState {
                 let mut healthy_generation = None;
                 for event in generations.iter().filter(|event| event.workload_id == workload_id && event.phase == "running") {
                     let Some(node) = node_by_id.get(event.node_id.as_str()) else { continue; };
-                    let Ok(mut client) = proto::agent_client::AgentClient::connect(node.address.clone()).await else { continue; };
+                    let Ok(mut client) = connect_agent(&node.address).await else { continue; };
                     let Ok(inspection) = client.inspect_workload(Request::new(proto::InspectWorkloadRequest {
                         workload_id: workload_id.clone(),
                     })).await else { continue; };
@@ -1240,9 +1240,9 @@ impl ApiState {
                     container_port: deployment.container_port,
                     host_port: initial_host_port,
                 };
-                let result = match proto::agent_client::AgentClient::connect(node.address.clone()).await {
+                let result = match connect_agent(&node.address).await {
                     Ok(mut client) => client.execute(Request::new(command)).await,
-                    Err(error) => Err(Status::unavailable(format!("connect to agent {}: {error}", node.node_id))),
+                    Err(error) => Err(error),
                 };
                 let mut completed = starting;
                 completed.fencing_term = token.term;
@@ -1251,7 +1251,7 @@ impl ApiState {
                     Ok(response) if response.get_ref().success => {
                         let mut healthy = false;
                         for _ in 0..60 {
-                            if let Ok(mut client) = proto::agent_client::AgentClient::connect(node.address.clone()).await
+                            if let Ok(mut client) = connect_agent(&node.address).await
                                 && let Ok(inspection) = client.inspect_workload(Request::new(proto::InspectWorkloadRequest {
                                     workload_id: workload_id.clone(),
                                 })).await
@@ -1291,12 +1291,23 @@ impl ApiState {
     }
 }
 
+async fn connect_agent(
+    address: &str,
+) -> Result<proto::agent_client::AgentClient<Channel>, Status> {
+    let endpoint = Endpoint::from_shared(address.to_owned())
+        .map_err(|error| Status::invalid_argument(format!("invalid node agent endpoint {address}: {error}")))?
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(10));
+    let channel = endpoint.connect().await
+        .map_err(|error| Status::unavailable(format!("connect to node agent {address}: {error}")))?;
+    Ok(proto::agent_client::AgentClient::new(channel))
+}
+
 async fn send_agent_command(
     address: &str,
     command: proto::ControlCommand,
 ) -> Result<proto::CommandResult, Status> {
-    let mut client = proto::agent_client::AgentClient::connect(address.to_owned()).await
-        .map_err(|error| Status::unavailable(format!("connect to agent {address}: {error}")))?;
+    let mut client = connect_agent(address).await?;
     Ok(client.execute(Request::new(command)).await?.into_inner())
 }
 
