@@ -287,7 +287,8 @@ fn child_mount_setup(config: &ChildConfig) -> io::Result<()> {
     // Every ORBIT container has a private network namespace, even when no
     // host veth is attached. Lower only that namespace's privileged-port threshold
     // so workloads can bind conventional service ports (for example nginx:80)
-    // after the runtime drops every capability. This does not alter the host
+    // with only the namespace-scoped CHOWN/SETGID/SETUID baseline retained.
+    // This does not alter the host
     // network namespace or grant CAP_NET_BIND_SERVICE.
     fs::write(
         merged.join("proc/sys/net/ipv4/ip_unprivileged_port_start"),
@@ -528,7 +529,7 @@ pub fn install_seccomp() -> io::Result<()> {
     Ok(())
 }
 
-pub fn drop_all_capabilities() -> io::Result<()> {
+pub fn set_minimal_workload_capabilities() -> io::Result<()> {
     #[repr(C)]
     struct CapHeader { version: u32, pid: i32 }
     #[repr(C)]
@@ -547,6 +548,7 @@ pub fn drop_all_capabilities() -> io::Result<()> {
     const RETAINED_CAPABILITIES: [libc::c_int; 3] = [CAP_CHOWN, CAP_SETGID, CAP_SETUID];
     let mut capability_mask = 0_u32;
     for capability in RETAINED_CAPABILITIES {
+        // SAFETY: PR_CAPBSET_READ receives only the scalar capability number.
         let present = unsafe { libc::prctl(libc::PR_CAPBSET_READ, capability, 0, 0, 0) };
         if present != 1 {
             return Err(io::Error::new(
@@ -602,7 +604,7 @@ pub fn drop_all_capabilities() -> io::Result<()> {
 
 fn orbit_runtime_close_fds_and_drop_privileges() -> io::Result<()> {
     close_inherited_fds()?;
-    drop_all_capabilities()?;
+    set_minimal_workload_capabilities()?;
     install_seccomp()
 }
 
