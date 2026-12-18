@@ -199,6 +199,13 @@ fn run_container_app_server() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn run_low_port_http_server() -> Result<(), Box<dyn std::error::Error>> {
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    let effective_capabilities = status.lines()
+        .find_map(|line| line.strip_prefix("CapEff:\\t"))
+        .ok_or("container effective capability set is missing")?;
+    if u64::from_str_radix(effective_capabilities, 16)? != 0 {
+        return Err("low-port regression helper unexpectedly retained Linux capabilities".into());
+    }
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 80))?;
     let (mut stream, _) = listener.accept()?;
     let mut request = [0_u8; 2048];
