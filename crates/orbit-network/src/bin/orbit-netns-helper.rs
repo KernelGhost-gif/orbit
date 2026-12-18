@@ -239,6 +239,12 @@ fn run_low_port_http_server() -> Result<(), Box<dyn std::error::Error>> {
             metadata.uid(), metadata.gid()
         ).into());
     }
+    // SAFETY: supplementary_groups points to a live, one-element GID array for
+    // the duration of setgroups; the GID is mapped in the rootful user namespace.
+    let supplementary_groups = [WORKER_ID];
+    if unsafe { libc::setgroups(supplementary_groups.len(), supplementary_groups.as_ptr()) } != 0 {
+        return Err(format!("setgroups([101]) failed: {}", io::Error::last_os_error()).into());
+    }
     // SAFETY: setgid/setuid change only this helper process's credentials within
     // its dedicated user namespace; the minimal workload capability set includes
     // the corresponding namespace-scoped capabilities.
