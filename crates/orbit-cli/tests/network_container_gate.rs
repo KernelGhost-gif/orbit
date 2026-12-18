@@ -252,7 +252,7 @@ fn two_alpine_containers_resolve_service_dns_and_receive_host_forwarded_tcp_udp(
     }
     let mut low_port_connection = low_port_connection
         .expect("capability-dropped networked container must accept TCP port 80");
-    low_port_connection.write_all(b"GET / HTTP/1.0\\r\\nHost: orbit.internal\\r\\n\\r\\n")
+    low_port_connection.write_all(b"GET / HTTP/1.0\r\nHost: orbit.internal\r\n\r\n")
         .expect("send low-port HTTP request");
     let mut low_port_response = Vec::new();
     low_port_connection.read_to_end(&mut low_port_response)
