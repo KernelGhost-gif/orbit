@@ -1124,6 +1124,7 @@ impl ApiState {
                     .collect::<Vec<_>>();
                 if current_events.iter().any(|event| {
                     event.phase == "starting"
+                        && node_by_id.contains_key(event.node_id.as_str())
                         && event.detail.strip_prefix("starting:")
                             .and_then(|value| value.split(':').next())
                             .and_then(|value| value.parse::<u64>().ok())
