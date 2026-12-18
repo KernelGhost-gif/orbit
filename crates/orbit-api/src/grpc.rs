@@ -306,6 +306,27 @@ struct NetworkRuntime {
 }
 
 
+fn raft_random_seed(node_id: &str) -> u64 {
+    let identity = node_id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        hash.wrapping_mul(0x100_0000_01b3).wrapping_add(u64::from(byte))
+    });
+    let clock = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            duration.as_secs().rotate_left(23) ^ u64::from(duration.subsec_nanos())
+        });
+    let process = u64::from(std::process::id()).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    // SplitMix64 finalizer: stable identity is mixed with per-process entropy so
+    // nodes with adjacent IDs do not repeat correlated election schedules.
+    let mut seed = identity ^ clock.rotate_left(17) ^ process;
+    seed ^= seed >> 30;
+    seed = seed.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    seed ^= seed >> 27;
+    seed = seed.wrapping_mul(0x94d0_49bb_1331_11eb);
+    seed ^= seed >> 31;
+    seed.max(1)
+}
+
 #[derive(Clone)]
 pub struct ApiState {
     raft: Arc<Mutex<RaftEngine>>,
@@ -321,9 +342,7 @@ impl ApiState {
     pub fn open(state_dir: &Path) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         fs::create_dir_all(state_dir)?;
         let node_id = std::env::var("ORBIT_NODE_ID").unwrap_or_else(|_| "orbit-control".to_owned());
-        let random_seed = node_id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            hash.wrapping_mul(0x100_0000_01b3).wrapping_add(u64::from(byte))
-        }).max(1);
+        let random_seed = raft_random_seed(&node_id);
         let mut peers = BTreeMap::new();
         if let Ok(raw) = std::env::var("ORBIT_RAFT_PEERS") {
             for item in raw.split(',').filter(|item| !item.is_empty()) {
@@ -343,8 +362,8 @@ impl ApiState {
         let config = RaftConfig {
             id: node_id,
             peers: peer_ids,
-            election_timeout_min_ms: 250,
-            election_timeout_max_ms: 550,
+            election_timeout_min_ms: 300,
+            election_timeout_max_ms: 700,
             heartbeat_interval_ms: 50,
             random_seed,
         };
@@ -379,7 +398,7 @@ impl ApiState {
         // intentionally sub-second.
         let consensus_state = self.clone();
         tokio::spawn(async move {
-            let mut timer = tokio::time::interval(Duration::from_millis(40));
+            let mut timer = tokio::time::interval(Duration::from_millis(20));
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 timer.tick().await;
