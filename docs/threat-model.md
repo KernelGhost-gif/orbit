@@ -15,7 +15,7 @@ A workload may attempt namespace escape, mount or procfs abuse, capability escal
 3. Make mount propagation private before constructing the root filesystem.
 4. Never accept the host root as a container root.
 5. Untrusted layer extraction must remain beneath a directory FD and reject symlinks/magic links; lexical path checks alone do not prevent TOCTOU races.
-6. Reduce capabilities and inherited descriptors before workload exec.
+6. Before workload exec, retain only user-namespace-scoped `CAP_CHOWN`, `CAP_SETGID`, and `CAP_SETUID`, remove every other capability from the bounding set, and close inherited descriptors. Do not grant `CAP_NET_BIND_SERVICE`; low service ports are enabled by a sysctl confined to the private network namespace.
 7. Validate the seccomp audit architecture before interpreting syscall numbers.
 8. Reject a stale (term,index) fencing token after a newer token has been persisted.
 9. A WAL record becomes visible to consensus only after its durability barrier succeeds.
@@ -23,12 +23,12 @@ A workload may attempt namespace escape, mount or procfs abuse, capability escal
 
 ## Implemented controls
 
-Identifier validation, namespace-map writing, cgroup controller writes, private mount and pivot-root helpers, path normalization and OCI whiteout classification, seccomp architecture discrimination, capability dropping, descriptor closing, WAL CRC/torn-tail recovery, monotonic fencing checks in SQLite, and resource-aware placement.
+Identifier validation, rootful 65,536-ID namespace maps, constrained non-root single-ID fallback, cgroup controller writes, private mount and pivot-root helpers, path normalization and OCI whiteout classification, seccomp architecture discrimination, a user-namespace-scoped CHOWN/SETGID/SETUID capability baseline, descriptor closing, WAL CRC/torn-tail recovery, monotonic fencing checks in SQLite, and resource-aware placement.
 
 ## Known gaps and residual risks
 
 - The parent/child handshake uses two pipes and a direct child PID rather than pidfds; startup races are bounded by the parent-death signal and synchronous wait/cleanup.
-- No verified mount namespace teardown, /dev construction, read-only /sys behavior, or PID 1 lifecycle integration test exists.
+- Non-root execution currently maps only the invoking UID/GID and denies supplementary groups; subordinate-ID provisioning is required for general rootless OCI images that use additional numeric users or groups.
 - The seccomp filter is a short deny-list and is not a default-deny profile.
 - OCI layer symlink/hardlink extraction is not implemented.
 - Raw Netlink encoding exists, but no privileged network configuration path is connected.
